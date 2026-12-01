@@ -8,13 +8,10 @@ Security issues should be reported privately before public disclosure.
 
 ## Supported Versions
 
-**ODVGateway v0.1.45** is the current supported release and the recommended
-deployment target. The OMP artifact version that ships the supported build is
-`0.1.87` (`odvgateway-web` in `omp-components.json`, bumped after the v0.1.45
-release commit as `scripts/release.ps1` instructs; `0.1.86` carries application
-version 0.1.45 plus the .NET SDK floor move, and `0.1.87` additionally carries
-the JPEG XL/AVIF source mappings); the two lines are
-deliberately independent and are not forced to match. Read each version out of
+**ODVGateway v0.1.46** is the current supported release and the recommended
+deployment target. The OMP artifact version built from the same source at the
+time of the release is `0.1.93` (`odvgateway-web` in `omp-components.json`); the
+two lines are deliberately independent and are not forced to match. Read each version out of
 its source file — `Directory.Build.props` for the application version and
 `omp-components.json` for the OMP artifact.
 
@@ -31,7 +28,8 @@ test-standard and dependency updates listed below.
 
 | Version | Security support | Notes |
 | --- | --- | --- |
-| 0.1.45 | :white_check_mark: | Current recommended release and only supported baseline |
+| 0.1.46 | :white_check_mark: | Current recommended release and only supported baseline |
+| 0.1.45 | :x: | Superseded by v0.1.46: JPEG XL and AVIF sources, `/prep` bodies accepted up to `maxPrepBodyBytes`, source packs that survive a failing source, opt-in reverse proxy support, relative client file paths rejected before resolution |
 | 0.1.44 | :x: | Superseded by v0.1.45: server-side signature validation and its worker removed (the viewer checks signatures itself), default CSP permits `'wasm-unsafe-eval'` for the viewer's opt-in OCR, a viewer request racing its `/prep` waits for it |
 | 0.1.43 | :x: | Superseded by v0.1.44: server-side PDF signature validation (off by default, isolated worker process), startup warning for a disabled bundle handoff, release SBOM, themed status pages, build output reproducible across checkout paths |
 | 0.1.42 | :x: | Superseded by v0.1.43: the default Content-Security-Policy no longer blocks the viewer's PDF print path or its PDF worker |
@@ -43,8 +41,19 @@ test-standard and dependency updates listed below.
 
 ## Recent release context
 
-The most recent releases are listed below for operational context. Only v0.1.45
+The most recent releases are listed below for operational context. Only v0.1.46
 is supported.
+
+### ODVGateway v0.1.46
+Changes since v0.1.45:
+
+- No vulnerability is fixed in this release. The changes below tighten existing behaviour.
+- A relative client file path is rejected before it is resolved against `trustedSourceRoots`. Earlier versions resolved it first and then applied the root check; the check itself is unchanged. This matters only when `trustClientFilePath` is enabled.
+- Forwarded headers stay ignored by default. The new `forwardedProxy` setting trusts `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` only from the exact proxy IP addresses in `forwardedProxy.knownProxies`, one hop, with no implicit loopback or network trust; enabling it without a valid address fails startup. Enabling it changes the scheme, host and remote address used for `bundleUrl`, same-host checks and relative initiator entries, so list only the directly connected proxies.
+- Status pages carry `Vary: Cookie` and `Cache-Control: no-store`, and `odv.config.js` and `odv.site.config.js` are served `no-store`. A refused direct-file open answers `403` instead of `500`, and a rejected hand-over logs the refused initiator.
+- `/prep` bodies are accepted up to `maxPrepBodyBytes` (50 MiB as shipped) because Kestrel and the shipped IIS `web.config` now follow that limit; the gateway's own limit is unchanged. Remote fetches from `/source` and `/source-pack` share one concurrency cap, and a source pack reports a failing or truncated source as an error frame.
+- JPEG XL and AVIF sources are passed through unchanged with their MIME types; decoding happens in OpenDocViewer. The unused inline-source modes ship disabled.
+- NLog.Web.AspNetCore 6.3.0. No known vulnerable packages at the time of the release; the release carries a CycloneDX SBOM.
 
 ### ODVGateway v0.1.45
 Changes since v0.1.44:

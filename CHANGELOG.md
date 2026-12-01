@@ -8,8 +8,14 @@ for its `0.1.x` release line.
 
 ## [Unreleased]
 
+## [0.1.46] - 2026-12-01
+
 ### Added
 
+- `forwardedProxy.enabled` and `forwardedProxy.knownProxies`: opt-in processing of
+  `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` from the listed proxy
+  IP addresses only, one hop. Off by default; enabling it without a valid address
+  fails startup.
 - The OMP web app artifact declares `ODVGateway:signatures` retired so HostAgent can
   accept its removal from `appsettings.json` during an upgrade.
 - JPEG XL (`jxl` / `image/jxl`) and AVIF (`avif` / `image/avif`) source MIME mappings
@@ -22,6 +28,9 @@ for its `0.1.x` release line.
   the README's diagram sections moved there. The README no longer claims that
   `inlineSources` / `remoteInlineSources` inline or prefetch bytes: the bundle never
   inlines, and only the remote timeout, retry and cookie-name keys affect the proxy.
+- `odv.config.js` and `odv.site.config.js` are served with `Cache-Control: no-store`,
+  like `index.html`; hashed assets stay immutable.
+- NLog.Web.AspNetCore 6.3.0.
 - .NET SDK floor raised to 10.0.404 (`global.json`, `rollForward: latestFeature`).
 - Test packages bumped to Microsoft.NET.Test.Sdk 18.11.0,
   Microsoft.AspNetCore.Mvc.Testing 10.0.15 (with explicit
@@ -30,6 +39,13 @@ for its `0.1.x` release line.
 
 ### Fixed
 
+- A source pack reads and validates a direct file in full before writing its frame
+  header, so a late read failure becomes an `ok:false` frame instead of corrupting
+  the frames after it; a file whose length changes during the read is an error.
+- Remote fetches from `/source` and `/source-pack` share one
+  `webClientSourceFallback.proxyMaxConcurrency` cap.
+- A relative client file path is rejected before it is resolved against
+  `trustedSourceRoots`.
 - `GET /source` answers `403` instead of a generic `500` when a trusted file
   resolves but the OS denies the data read (`FileInfo.Exists` succeeds on
   attributes alone, so the refusal surfaces only at open time).
