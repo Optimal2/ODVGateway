@@ -10,6 +10,8 @@ for its `0.1.x` release line.
 
 ### Added
 
+- The OMP web app artifact declares `ODVGateway:signatures` retired so HostAgent can
+  accept its removal from `appsettings.json` during an upgrade.
 - JPEG XL (`jxl` / `image/jxl`) and AVIF (`avif` / `image/avif`) source MIME mappings
   and default inline/remote-inline allowlists, including both shipped configuration templates.
   The gateway streams source bytes unchanged; decoding remains in OpenDocViewer.

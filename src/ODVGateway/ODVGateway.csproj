@@ -19,8 +19,7 @@
     <InternalsVisibleTo Include="ODVGateway.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <!-- Packaging/ holds the OMP artifact configuration file shipped inside the
-         artifact package (configuration/appsettings.json), not in the payload. -->
+    <!-- Packaging/ holds OMP artifact configuration files for the package envelope. -->
     <Content Remove="Packaging/**" />
   </ItemGroup>
 </Project>
