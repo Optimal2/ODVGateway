@@ -9,7 +9,7 @@ ticket stream, or both. ODVGateway is also packaged as an OpenModulePlatform
 
 Current application version (`Directory.Build.props` `<Version>`):
 **v0.1.46**. Current OMP artifact version (`omp-components.json`):
-**0.1.94**. The two lines are deliberately independent — the OMP artifact
+**0.1.95**. The two lines are deliberately independent — the OMP artifact
 can move for a deployable change without an official release, and an
 official release can ship without bumping the artifact. Read both numbers
 out of their files; this paragraph names them once and can lag. Verified
@@ -469,7 +469,7 @@ The two distribution outputs share the `ODVGateway-` prefix and the same
   `scripts/omp/build-repository-objects.ps1:Get-ArtifactPackageName` from
   the five `omp-components.json` fields (`moduleKey`, `appKey`,
   `packageType`, `targetName`, `version`). Example for the current build:
-  `odvgateway__odvgateway_webapp__web-app__odvgateway__0.1.94.zip`.
+  `odvgateway__odvgateway_webapp__web-app__odvgateway__0.1.95.zip`.
 
 The two archives are rebuilt independently: an official release may or
 may not roll into the next OMP artifact, and vice versa — the

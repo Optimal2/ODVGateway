@@ -8,6 +8,13 @@ for its `0.1.x` release line.
 
 ## [Unreleased]
 
+### Fixed
+
+- `inlineSources.extensions`, `remoteInlineSources.extensions` and the remote cookie-name
+  lists no longer repeat entries when a site file lists values the defaults already have.
+  The configuration binder appends a configured array to the default array; duplicates are
+  now removed after binding. Visible in `/health`; no request behaviour changes.
+
 ## [0.1.46] - 2026-12-01
 
 ### Added

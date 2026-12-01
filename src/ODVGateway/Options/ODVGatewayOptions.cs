@@ -4,6 +4,28 @@ public sealed class ODVGatewayOptions
 {
     public const string SectionName = "ODVGateway";
 
+    /// <summary>
+    /// The configuration binder appends a configured array to the default
+    /// array of the options class instead of replacing it, so a site file
+    /// that lists the same values again produced each entry twice. Called
+    /// after binding; keeps the first occurrence and the original order.
+    /// </summary>
+    public void RemoveDuplicateListEntries()
+    {
+        InlineSources.Extensions = Distinct(InlineSources.Extensions);
+        RemoteInlineSources.Extensions = Distinct(RemoteInlineSources.Extensions);
+        RemoteInlineSources.AspxAuthCookieNames = Distinct(RemoteInlineSources.AspxAuthCookieNames);
+        RemoteInlineSources.SessionCookieNames = Distinct(RemoteInlineSources.SessionCookieNames);
+    }
+
+    private static string[] Distinct(string[]? values)
+    {
+        return (values ?? [])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
     public string OpenDocViewerDistPath { get; set; } = string.Empty;
 
     public bool RequireExplicitOpenDocViewerDistPath { get; set; }

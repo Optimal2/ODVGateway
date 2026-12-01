@@ -65,6 +65,7 @@ builder.WebHost.ConfigureKestrel(options =>
 
 builder.Services.Configure<ODVGatewayOptions>(
     builder.Configuration.GetSection(ODVGatewayOptions.SectionName));
+builder.Services.PostConfigure<ODVGatewayOptions>(options => options.RemoveDuplicateListEntries());
 builder.Services.AddSingleton<ContentTypeMapper>();
 builder.Services.AddSingleton<GatewaySessionStore>();
 builder.Services.AddSingleton<DirectSourceFileResolver>();
