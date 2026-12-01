@@ -10,7 +10,7 @@ Security issues should be reported privately before public disclosure.
 
 **ODVGateway v0.1.46** is the current supported release and the recommended
 deployment target. The OMP artifact version built from the same source at the
-time of the release is `0.1.93` (`odvgateway-web` in `omp-components.json`); the
+time of the release is `0.1.93`, and `0.1.94` (`odvgateway-web` in `omp-components.json`) is the first artifact that carries application version 0.1.46; the
 two lines are deliberately independent and are not forced to match. Read each version out of
 its source file — `Directory.Build.props` for the application version and
 `omp-components.json` for the OMP artifact.
