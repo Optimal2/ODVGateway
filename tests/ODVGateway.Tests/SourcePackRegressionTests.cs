@@ -81,7 +81,7 @@ public sealed class SourcePackRegressionTests
         var source = CreateSource(filePath: "");
         var session = CreateSession(source);
         var logger = new CaptureLogger();
-        var response = new HttpResponseMessage(HttpStatusCode.OK)
+        using var response = new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StreamContent(new MemoryStream(new byte[8]))
         };
