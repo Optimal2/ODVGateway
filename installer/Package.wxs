@@ -1,0 +1,18 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="ODVGateway"
+    Version="$(var.ProductVersion)"
+    ProductCode="$(var.ProductCode)"
+    Manufacturer="ODVGateway contributors"
+    UpgradeCode="B3C1FF26-5A1B-4D37-B106-A3058CF7ECB0"
+    Scope="perMachine">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of ODVGateway is already installed. Uninstall it before installing this version." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ODVGateway" />
+    </StandardDirectory>
+    <Feature Id="ODVGatewayFeature" Title="ODVGateway" Level="1">
+      <ComponentGroupRef Id="ODVGatewayPayload" />
+    </Feature>
+  </Package>
+</Wix>

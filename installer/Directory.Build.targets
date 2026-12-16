@@ -1,0 +1,9 @@
+<Project>
+  <!--
+    Deliberately empty. The repository-root Directory.Build.targets imports the
+    shared OpenModulePlatform.DeterministicStaticWebAssets.targets file, which
+    is specific to the .NET Web SDK and would fail a WiX build. The WiX
+    invocation is independent of that pipeline; the OMP packaging pipeline
+    does not traverse installer/.
+  -->
+</Project>

@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "pathBase": "INSTALLFOLDER, corresponding to the contents of the publish output at the zip root",
+  "rules": {
+    "exactEntryPrecedesGlob": true,
+    "adminCreatedGlobsMatchOnlyFilesAbsentFromPublishZip": true
+  },
+  "files": [
+    {
+      "path": "web.config",
+      "category": "shipped-editable",
+      "reason": "IIS deployment policy can be narrowed or changed in place. The shipped template enables stdout logging only as a temporary troubleshooting step; production deployments typically keep it off and may also raise maxUrl/maxQueryString/maxAllowedContentLength.",
+      "evidence": [
+        "src/ODVGateway/web.config:36-42",
+        "src/ODVGateway/web.config:48",
+        "README.md:329-333",
+        "SECURITY.md:181-187"
+      ]
+    },
+    {
+      "path": "appsettings.json",
+      "category": "shipped-editable",
+      "reason": "Per-deployment configuration. Replaces the shipped sample paths with deployment-specific values: openDocViewerDistPath, trustedSourceRoots, webClientHandoff.allowedInitiatorUrls, AllowedHosts, metadataAliases, contentSecurityPolicy, logDirectory and the reverse-proxy / forwarded-header / source-transport knobs.",
+      "evidence": [
+        "README.md:113-122",
+        "README.md:308-312",
+        "README.md:357-366",
+        "SECURITY.md:210-212",
+        "src/ODVGateway/appsettings.json:9-15",
+        "src/ODVGateway/appsettings.json:40-110"
+      ]
+    },
+    {
+      "path": "appsettings.Development.json",
+      "category": "shipped-editable",
+      "reason": "Active only when ASPNETCORE_ENVIRONMENT=Development (the standard ASP.NET Core CreateBuilder chain). A developer or smoke-test installation may edit it to point at a sibling OpenDocViewer checkout or alternate demo roots; preserve that edit across upgrade and uninstall.",
+      "evidence": [
+        "src/ODVGateway/appsettings.Development.json:1-14",
+        "src/ODVGateway/Program.cs:49 (WebApplication.CreateBuilder follows the standard Development-on-Development-env loading order)"
+      ]
+    },
+    {
+      "path": "logs/**",
+      "category": "admin-created",
+      "reason": "NLog writes to ${basedir}/logs (configurable). The directory is deployment-owned runtime data and must survive upgrade, repair and uninstall so log history is not silently lost. The shipped template only references the directory; no file in it ships.",
+      "evidence": [
+        "src/ODVGateway/appsettings.json:14",
+        "src/ODVGateway/appsettings.json:18-19",
+        "src/ODVGateway/web.config:42 (stdoutLogFile=\".\\logs\\stdout\")"
+      ]
+    }
+  ]
+}

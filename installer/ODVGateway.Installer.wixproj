@@ -1,0 +1,32 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <PropertyGroup>
+    <!--
+      WixToolset.Sdk 5.0.2 is pinned exactly. WiX 5 is the newest line before
+      the Open Source Maintenance Fee started; 5.0.2 includes the fixes for the
+      three WiX security advisories (Burn DLL redirection, Burn binary
+      hijacking as SYSTEM, RemoveFolderEx junction deletion). WiX 5 reached end
+      of consumer support on 2026-02-05. See the README of the sibling
+      OpenDocViewer repository for the full reasoning.
+    -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">0.1.0</ProductVersion>
+    <ProductCode Condition="'$(ProductCode)' == ''">*</ProductCode>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <PayloadFolder Condition="'$(PayloadFolder)' == ''">$(MSBuildProjectDirectory)</PayloadFolder>
+    <GeneratedPayloadFragment Condition="'$(GeneratedPayloadFragment)' == ''">$(MSBuildProjectDirectory)\obj\GeneratedPayload.wxs</GeneratedPayloadFragment>
+    <DefineConstants>ProductVersion=$(ProductVersion);ProductCode=$(ProductCode);PayloadFolder=$(PayloadFolder)</DefineConstants>
+    <!--
+      The companion build script produces an AllowSameVersionUpgrades="yes" MajorUpgrade row.
+      WiX deliberately flags the inclusive same-version Upgrade row with ICE61; that row is
+      intentional here (it lets a same-version rebuild replace a registered product instead of
+      leaving two side-by-side registrations). Downgrade detection stays enabled.
+    -->
+    <SuppressIces>ICE61</SuppressIces>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Package.wxs" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('$(GeneratedPayloadFragment)')">
+    <Compile Include="$(GeneratedPayloadFragment)" />
+  </ItemGroup>
+</Project>

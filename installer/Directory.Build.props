@@ -1,0 +1,35 @@
+<Project>
+  <!--
+    Isolates the installer/ subtree from the repository-root Directory.Build.props
+    so the WiX project only sees the WiX-related properties declared inside its
+    own .wixproj. The root props set Directory.Build.props -level analysis and
+    code-style switches meant for the .NET projects (Microsoft.NET.Sdk.Web,
+    Microsoft.NET.Sdk) and would otherwise fail the WiX build.
+
+    The OMP artifact path must remain byte-identical to a build that does not
+    import the root targets. The installer/ subtree is intentionally outside
+    scripts/omp/ and src/ so the OMP packaging pipeline never imports these
+    files. See AGENTS.md ("Hard limits for every job in this campaign") and the
+    standalone-MSI plan agreed with WP1.
+  -->
+  <PropertyGroup>
+    <!-- Disable Roslyn analyzers and code-style enforcement for the WiX project:
+         the project compiles a small set of WiX source files with the
+         WiXToolset.Sdk, which does not emit C# or VB code. Inheriting the root
+         values produced a hard build failure on netstandard metadata that WiX
+         does not define. -->
+    <RunAnalyzers>false</RunAnalyzers>
+    <RunAnalyzersDuringBuild>false</RunAnalyzersDuringBuild>
+    <AnalysisLevel>none</AnalysisLevel>
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- Pin the .NET target the WiX SDK 5.0.2 expects. The root props leave the
+         default for the .NET projects; this isolated MSBuild invocation does
+         not need them. -->
+    <TargetFramework>net8.0</TargetFramework>
+    <!-- Source revision stays out of the build output, the same way it is kept
+         out of the application assemblies in Directory.Build.props. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+  </PropertyGroup>
+</Project>
