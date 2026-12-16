@@ -45,7 +45,7 @@ Describe 'Standalone payload refused directories' {
         # real checkout (artifacts/, publish/ are git-ignored build output),
         # and the tests must not create them there.
         $fakeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('odvgw-signroot-' + [guid]::NewGuid().ToString('N'))
-        foreach ($relative in @('src/ODVGateway', 'publish', 'artifacts/omp-output', 'payload')) {
+        foreach ($relative in @('src/ODVGateway', 'publish', 'artifacts/omp-objects/build', 'artifacts/archive/pkg', 'artifacts/standalone-installer/.work-abc/extracted', 'payload')) {
             New-Item -ItemType Directory -Path (Join-Path $fakeRoot $relative) -Force | Out-Null
         }
         $script:FakeRepoRoot = $fakeRoot
@@ -56,7 +56,10 @@ Describe 'Standalone payload refused directories' {
         @{ Case = 'src'; Relative = 'src' }
         @{ Case = 'src nested'; Relative = 'src/ODVGateway' }
         @{ Case = 'publish'; Relative = 'publish' }
-        @{ Case = 'artifacts omp output'; Relative = 'artifacts/omp-output' }
+        @{ Case = 'OMP objects'; Relative = 'artifacts/omp-objects' }
+        @{ Case = 'OMP objects nested'; Relative = 'artifacts/omp-objects/build' }
+        @{ Case = 'OMP archive'; Relative = 'artifacts/archive' }
+        @{ Case = 'OMP archive nested'; Relative = 'artifacts/archive/pkg' }
         @{ Case = 'artifacts root'; Relative = 'artifacts' }
         @{ Case = 'payload'; Relative = 'payload' }
     ) {
@@ -64,6 +67,14 @@ Describe 'Standalone payload refused directories' {
 
         { Assert-PayloadDirectoryAllowed -CandidateDirectory $candidate -RepositoryRoot $script:FakeRepoRoot } |
             Should -Throw -ExpectedMessage '*refused*'
+    }
+
+    It 'Allows the standalone installer extraction directory' {
+        $candidate = Join-Path $script:FakeRepoRoot 'artifacts/standalone-installer/.work-abc/extracted'
+
+        $resolved = Assert-PayloadDirectoryAllowed -CandidateDirectory $candidate -RepositoryRoot $script:FakeRepoRoot
+
+        $resolved | Should -Be ([System.IO.Path]::GetFullPath($candidate).TrimEnd('\', '/'))
     }
 
     It 'Refuses a missing directory' {
@@ -93,25 +104,26 @@ Describe 'Standalone payload signing run' {
         $env:SIGN_MOCK_LOG = Join-Path $work 'calls.log'
     }
 
-    It 'Signs only first-party files and leaves third-party bytes identical' {
+    It 'Signs only payload-root first-party files and leaves everything else identical' {
         $payload = Join-Path $script:Work 'payload'
         $fixture = New-SigningPayloadFixture -PayloadDirectory $payload -SignedSource $script:SignedSource
         $mock = Join-Path $script:Work 'mock-sign.ps1'
         Write-MockSignScript -Path $mock -Mode RecordOnly -LogPath $env:SIGN_MOCK_LOG
         $listPath = Join-Path $script:Work 'signed.json'
 
-        & $script:SignScript -PayloadDirectory $payload -SignScript $mock -SignedListPath $listPath
+        $result = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory $payload -SignScript $mock -SignedListPath $listPath
 
+        $result.ExitCode | Should -Be 0 -Because $result.Output
         $calls = @(Get-Content -LiteralPath $env:SIGN_MOCK_LOG)
-        $calls | Should -HaveCount $fixture.FirstParty.Count
-        foreach ($file in $fixture.FirstParty) {
+        $calls | Should -HaveCount $fixture.RootFirstParty.Count
+        foreach ($file in $fixture.RootFirstParty) {
             $calls | Should -Contain "$file|$([System.IO.Path]::GetFileName($file))"
         }
-        foreach ($file in $fixture.ThirdParty) {
+        foreach ($file in @($fixture.NestedFirstParty + $fixture.ThirdParty)) {
             (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash | Should -Be $fixture.Hashes[$file]
         }
         $entries = @(Get-Content -LiteralPath $listPath -Raw | ConvertFrom-Json)
-        $entries | Should -HaveCount $fixture.FirstParty.Count
+        $entries | Should -HaveCount $fixture.RootFirstParty.Count
         foreach ($entry in $entries) {
             $entry.status | Should -Be 'signed'
             $entry.PSObject.Properties.Name | Should -Contain 'relativePath'
@@ -121,7 +133,7 @@ Describe 'Standalone payload signing run' {
             (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash | Should -Be $entry.sha256After
         }
         $relativePaths = @($entries | ForEach-Object { $_.relativePath } | Sort-Object)
-        $relativePaths -join ';' | Should -Be 'ODVGateway.dll;ODVGateway.exe;sub/ODVGateway.dll'
+        $relativePaths -join ';' | Should -Be 'ODVGateway.dll;ODVGateway.exe'
     }
 
     It 'Fails when no first-party binary is found' {
@@ -131,8 +143,10 @@ Describe 'Standalone payload signing run' {
         $mock = Join-Path $script:Work 'mock-sign.ps1'
         Write-MockSignScript -Path $mock -Mode RecordOnly -LogPath $env:SIGN_MOCK_LOG
 
-        { & $script:SignScript -PayloadDirectory $payload -SignScript $mock } |
-            Should -Throw -ExpectedMessage '*first-party*'
+        $result = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory $payload -SignScript $mock
+
+        $result.ExitCode | Should -Be 1 -Because $result.Output
+        $result.Output | Should -Match 'first-party'
     }
 
     It 'Reports not-configured with a warning and unchanged files' {
@@ -142,56 +156,63 @@ Describe 'Standalone payload signing run' {
         Write-MockSignScript -Path $mock -Mode NotConfigured
         $listPath = Join-Path $script:Work 'signed.json'
 
-        & $script:SignScript -PayloadDirectory $payload -SignScript $mock -SignedListPath $listPath -WarningVariable testWarnings
+        $result = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory $payload -SignScript $mock -SignedListPath $listPath
 
-        @($testWarnings).Count | Should -BeGreaterThan 0
-        "$($testWarnings | Out-String)" | Should -Match 'not configured'
+        $result.ExitCode | Should -Be 0 -Because $result.Output
+        $result.Output | Should -Match 'not configured'
         foreach ($file in @($fixture.FirstParty + $fixture.ThirdParty)) {
             (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash | Should -Be $fixture.Hashes[$file]
         }
         $entries = @(Get-Content -LiteralPath $listPath -Raw | ConvertFrom-Json)
-        $entries | Should -HaveCount $fixture.FirstParty.Count
+        $entries | Should -HaveCount $fixture.RootFirstParty.Count
         foreach ($entry in $entries) {
             $entry.status | Should -Be 'not-configured'
             $entry.sha256Before | Should -Be $entry.sha256After
         }
     }
 
-    It 'Fails not-configured with RequireSignature' {
+    It 'Exits 3 for not-configured with RequireSignature' {
         $payload = Join-Path $script:Work 'payload'
         $null = New-SigningPayloadFixture -PayloadDirectory $payload -SignedSource $script:SignedSource
         $mock = Join-Path $script:Work 'mock-sign.ps1'
         Write-MockSignScript -Path $mock -Mode NotConfigured
 
-        { & $script:SignScript -PayloadDirectory $payload -SignScript $mock -RequireSignature } |
-            Should -Throw -ExpectedMessage '*not configured*'
+        $result = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory $payload -SignScript $mock -RequireSignature
+
+        $result.ExitCode | Should -Be 3 -Because $result.Output
+        $result.Output | Should -Match 'not configured'
     }
 
-    It 'Warns on a missing helper and fails it with RequireSignature' {
+    It 'Warns on a missing helper and exits 3 for it with RequireSignature' {
         $payload = Join-Path $script:Work 'payload'
-        $null = New-SigningPayloadFixture -PayloadDirectory $payload -SignedSource $script:SignedSource
+        $fixture = New-SigningPayloadFixture -PayloadDirectory $payload -SignedSource $script:SignedSource
         $missing = Join-Path $script:Work 'no-such-sign.ps1'
         $listPath = Join-Path $script:Work 'signed.json'
 
-        & $script:SignScript -PayloadDirectory $payload -SignScript $missing -SignedListPath $listPath -WarningVariable testWarnings
+        $result = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory $payload -SignScript $missing -SignedListPath $listPath
 
-        @($testWarnings).Count | Should -BeGreaterThan 0
+        $result.ExitCode | Should -Be 0 -Because $result.Output
+        $result.Output | Should -Match 'not configured'
         $entries = @(Get-Content -LiteralPath $listPath -Raw | ConvertFrom-Json)
-        $entries | Should -HaveCount 3
+        $entries | Should -HaveCount $fixture.RootFirstParty.Count
         foreach ($entry in $entries) {
             $entry.status | Should -Be 'not-configured'
         }
 
-        { & $script:SignScript -PayloadDirectory $payload -SignScript $missing -RequireSignature } |
-            Should -Throw -ExpectedMessage '*not configured*'
+        $required = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory $payload -SignScript $missing -RequireSignature
+
+        $required.ExitCode | Should -Be 3 -Because $required.Output
+        $required.Output | Should -Match 'not configured'
     }
 
     It 'Refuses a payload directory inside the repository' {
         $mock = Join-Path $script:Work 'mock-sign.ps1'
         Write-MockSignScript -Path $mock -Mode RecordOnly -LogPath $env:SIGN_MOCK_LOG
 
-        { & $script:SignScript -PayloadDirectory (Join-Path $script:RepoRoot 'src') -SignScript $mock } |
-            Should -Throw -ExpectedMessage '*refused*'
+        $result = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory (Join-Path $script:RepoRoot 'src') -SignScript $mock
+
+        $result.ExitCode | Should -Be 1 -Because $result.Output
+        $result.Output | Should -Match 'refused'
     }
 
     It 'Treats a failing helper as an error' {
@@ -200,7 +221,9 @@ Describe 'Standalone payload signing run' {
         $mock = Join-Path $script:Work 'mock-sign.ps1'
         Write-MockSignScript -Path $mock -Mode Failing
 
-        { & $script:SignScript -PayloadDirectory $payload -SignScript $mock } |
-            Should -Throw -ExpectedMessage '*Signing script failed*'
+        $result = Invoke-SigningScriptFresh -ScriptPath $script:SignScript -PayloadDirectory $payload -SignScript $mock
+
+        $result.ExitCode | Should -Be 1 -Because $result.Output
+        $result.Output | Should -Match 'Signing script failed'
     }
 }

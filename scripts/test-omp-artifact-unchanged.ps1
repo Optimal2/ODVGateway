@@ -12,9 +12,11 @@
     repository and removed afterwards; the operator checkout is never written.
 
     The script also greps build-omp-objects.ps1 and every helper under
-    scripts/omp/ for any reference to sign-artifacts.ps1, sign, Authenticode
-    or the external signing helper, so the OMP artifact path is proved to be
-    free of signing calls.
+    scripts/omp/ for any reference to sign-artifacts.ps1,
+    sign-standalone-payload.ps1, signtool, Authenticode
+    (Get-/Set-AuthenticodeSignature), the external signing helper, Trusted
+    Signing, or a generic signing call, so the OMP artifact path is proved
+    to be free of signing calls.
 
     Exit codes: 0 = passed; 1 = hash mismatch; 2 = payload entries mismatch; 3
     = signing reference found in the OMP artifact path; 4 = build or worktree
@@ -28,8 +30,8 @@
 
 .PARAMETER OmpRepositoryRoot
     Path to the OpenModulePlatform checkout that holds scripts/deployment/
-    new-omp-artifact-package.ps1. Default sibling OpenModulePlatform folder,
-    then $env:OMP_REPOSITORY_ROOT, then $env:OMP_PLATFORM_ROOT.
+    new-omp-artifact-package.ps1. An explicit value wins; otherwise
+    $env:OMP_PLATFORM_ROOT, then the sibling OpenModulePlatform folder.
 
 .PARAMETER ScratchRoot
     Parent for the two comparison worktrees and build output. Defaults to
@@ -81,9 +83,8 @@ if (-not (Test-Path -LiteralPath $repositoryGit)) {
 
 if ([string]::IsNullOrWhiteSpace($OmpRepositoryRoot)) {
     $candidates = @(
-        (Join-Path (Split-Path -Parent $repositoryRoot) 'OpenModulePlatform'),
-        $env:OMP_REPOSITORY_ROOT,
-        $env:OMP_PLATFORM_ROOT
+        $env:OMP_PLATFORM_ROOT,
+        (Join-Path (Split-Path -Parent $repositoryRoot) 'OpenModulePlatform')
     )
     foreach ($candidate in $candidates) {
         if (-not [string]::IsNullOrWhiteSpace($candidate) -and
@@ -122,13 +123,26 @@ $createdOutputDirs = @($baseOutput, $headOutput)
 $createdExtractDirs = @($baseExtract, $headExtract)
 
 function Remove-CreatedDirectories {
-    foreach ($path in @($createdWorktrees + $createdOutputDirs + $createdExtractDirs)) {
-        if ((-not $KeepWorktrees) -and (Test-Path -LiteralPath $path)) {
-            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $KeepWorktrees) {
+        foreach ($path in @($createdWorktrees)) {
+            if (Test-Path -LiteralPath $path) {
+                # Unregister the worktree so no prunable entry accumulates in
+                # the shared repository metadata; fall back to a plain removal
+                # only when git cannot remove it.
+                & git -C $repositoryRoot worktree remove --force $path 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath $path)) {
+                    Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
-    }
-    if ((Test-Path -LiteralPath $worktreesRoot) -and -not $KeepWorktrees) {
-        Remove-Item -LiteralPath $worktreesRoot -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($path in @($createdOutputDirs + $createdExtractDirs)) {
+            if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (Test-Path -LiteralPath $worktreesRoot) {
+            Remove-Item -LiteralPath $worktreesRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -297,11 +311,14 @@ function Test-OmpSigningReachable {
 
     $patternGroups = @(
         @{ Name = 'sign-artifacts.ps1'; Regex = 'sign-artifacts\.ps1' },
+        @{ Name = 'sign-standalone-payload.ps1'; Regex = 'sign-standalone-payload\.ps1' },
+        @{ Name = 'signtool'; Regex = '(?i)signtool' },
         @{ Name = 'Authenticode';       Regex = 'Authenticode' },
         @{ Name = 'Get-AuthenticodeSignature'; Regex = 'Get-AuthenticodeSignature' },
         @{ Name = 'Set-AuthenticodeSignature'; Regex = 'Set-AuthenticodeSignature' },
         @{ Name = 'signing helper reference'; Regex = '(?i)\bsigning[- ]helper\b' },
-        @{ Name = 'Trusted Signing'; Regex = 'Trusted Signing' }
+        @{ Name = 'Trusted Signing'; Regex = 'Trusted Signing' },
+        @{ Name = 'generic signing call'; Regex = '(?i)\bsign(ing)?\b' }
     )
 
     $targets = @(
@@ -346,6 +363,14 @@ try {
     Write-Host "Base ref:   $BaseCommit"
     Write-Host "Head ref:   $HeadCommit"
     Write-Host "OMP root:   $OmpRepositoryRoot"
+    $ompCommitLines = @(& git -C $OmpRepositoryRoot rev-parse HEAD 2>&1)
+    $ompCommitSha = if ($ompCommitLines.Count -gt 0) { "$($ompCommitLines[0])".Trim() } else { '' }
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "OMP commit:   $ompCommitSha"
+    }
+    else {
+        Write-Host "OMP commit:   (could not resolve: $ompCommitSha)"
+    }
     Write-Host "Scratch:    $ScratchRoot"
 
     $baseWorktreePath = New-ComparisonWorktree -Ref $BaseCommit -Destination $baseWorktree

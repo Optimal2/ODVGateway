@@ -78,7 +78,7 @@
     pwsh -NoProfile -NonInteractive -File scripts/test-standalone-installer.ps1 -Mode Extract -MsiPath .\ODVGateway-0.1.46.msi -PublishZip .\ODVGateway-v0.1.46.zip
 
 .EXAMPLE
-    pwsh -NoProfile -NonInteractive -File scripts/test-standalone-installer.ps1 -Mode Upgrade -ScratchRoot G:\AI_Workdir\odvgw-installer-tests
+    pwsh -NoProfile -NonInteractive -File scripts/test-standalone-installer.ps1 -Mode Upgrade -ScratchRoot <scratch>\odvgw-installer-tests
 #>
 [CmdletBinding(DefaultParameterSetName = 'Upgrade')]
 param(

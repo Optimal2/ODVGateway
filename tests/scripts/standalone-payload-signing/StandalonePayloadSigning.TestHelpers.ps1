@@ -73,8 +73,11 @@ function Get-SigningFixtureSource {
 function New-SigningPayloadFixture {
     # Builds a payload directory: first-party files are renamed copies of a
     # binary that verifies as Valid; the rest is unsigned third-party noise.
-    # Returns a hashtable with PayloadDirectory, FirstParty (full paths),
-    # ThirdParty (full paths) and Hashes (path -> SHA-256 before the run).
+    # The nested sub/ODVGateway.dll copy exists to prove that only payload-
+    # root files are signed (it must stay untouched). Returns a hashtable
+    # with PayloadDirectory, FirstParty (all full paths), RootFirstParty,
+    # NestedFirstParty, ThirdParty (full paths) and Hashes (path -> SHA-256
+    # before the run).
     param(
         [Parameter(Mandatory = $true)][string]$PayloadDirectory,
         [Parameter(Mandatory = $true)][string]$SignedSource
@@ -82,11 +85,14 @@ function New-SigningPayloadFixture {
 
     $nested = Join-Path $PayloadDirectory 'sub'
     New-Item -ItemType Directory -Path $nested -Force | Out-Null
-    $firstParty = @(
+    $rootFirstParty = @(
         (Join-Path $PayloadDirectory 'ODVGateway.dll'),
-        (Join-Path $PayloadDirectory 'ODVGateway.exe'),
+        (Join-Path $PayloadDirectory 'ODVGateway.exe')
+    )
+    $nestedFirstParty = @(
         (Join-Path $nested 'ODVGateway.dll')
     )
+    $firstParty = @($rootFirstParty + $nestedFirstParty)
     foreach ($target in $firstParty) {
         Copy-Item -LiteralPath $SignedSource -Destination $target -Force
     }
@@ -112,8 +118,68 @@ function New-SigningPayloadFixture {
     return @{
         PayloadDirectory = $PayloadDirectory
         FirstParty       = $firstParty
+        RootFirstParty   = $rootFirstParty
+        NestedFirstParty = $nestedFirstParty
         ThirdParty       = $thirdParty
         Hashes           = $hashes
+    }
+}
+
+function Invoke-SigningScriptFresh {
+    # Runs scripts/sign-standalone-payload.ps1 in a fresh child pwsh process
+    # and returns its exit code plus combined output. A fresh process is
+    # required because the script ends with an explicit exit code (0 on
+    # success, 3 when signing is not configured with -RequireSignature),
+    # which would end the Pester host when invoked in-process.
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [Parameter(Mandatory = $true)][string]$PayloadDirectory,
+        [string]$SignScript = '',
+        [string]$SignedListPath = '',
+        [switch]$RequireSignature
+    )
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = 'pwsh'
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.ArgumentList.Add('-NoProfile')
+    $startInfo.ArgumentList.Add('-NonInteractive')
+    $startInfo.ArgumentList.Add('-File')
+    $startInfo.ArgumentList.Add($ScriptPath)
+    $startInfo.ArgumentList.Add('-PayloadDirectory')
+    $startInfo.ArgumentList.Add($PayloadDirectory)
+    if (-not [string]::IsNullOrWhiteSpace($SignScript)) {
+        $startInfo.ArgumentList.Add('-SignScript')
+        $startInfo.ArgumentList.Add($SignScript)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SignedListPath)) {
+        $startInfo.ArgumentList.Add('-SignedListPath')
+        $startInfo.ArgumentList.Add($SignedListPath)
+    }
+    if ($RequireSignature) {
+        $startInfo.ArgumentList.Add('-RequireSignature')
+    }
+
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+
+        $outputBuffer = New-Object 'System.Text.StringBuilder'
+        if (-not [string]::IsNullOrEmpty($stdout)) { [void]$outputBuffer.AppendLine($stdout.TrimEnd()) }
+        if (-not [string]::IsNullOrEmpty($stderr)) { [void]$outputBuffer.AppendLine($stderr.TrimEnd()) }
+
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Output   = $outputBuffer.ToString().TrimEnd()
+        }
+    }
+    finally {
+        $process.Dispose()
     }
 }
 

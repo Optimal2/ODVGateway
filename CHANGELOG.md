@@ -17,14 +17,22 @@ for its `0.1.x` release line.
     release distribution zip or a release tag; with `-Sign -RequireSignature` it signs
     first-party binaries first and then the MSI through the sibling
     OpenModulePlatform clone's `scripts/deployment/sign-artifacts.ps1`, writing the
-    payload's `signed-files.json` next to the MSI.
+    payload's `signed-files.json` next to the MSI. The payload helper runs as a
+    child `pwsh` process (one argument per token); its exit code 3 (signing not
+    configured with `-RequireSignature`) is mapped to the
+    `StandaloneInstallerSigningNotConfigured` error.
   - `scripts/sign-standalone-payload.ps1` discovers the first-party binary names
     from `src/**/*.csproj` (never hard-coded) and signs each `*.dll`/`*.exe`
-    in-place; refuses a `-PayloadDirectory` inside `src/`, `publish/`, `artifacts/`
-    or `payload/`.
-  - `scripts/standalone-installer-admin-files.json` tracks the three shipped-editable
-    files (`web.config`, `appsettings.json`, `appsettings.Development.json`) and the
-    admin-created `logs/**` glob with file:line evidence.
+    at the payload root in-place (subdirectories are never signed); refuses a
+    `-PayloadDirectory` inside `src/`, `publish/`, `payload/`, the OMP artifact
+    output folders (`artifacts/omp-objects/`, `artifacts/archive/`) or exactly
+    at the `artifacts/` root, while allowing `artifacts/standalone-installer*`.
+    Exits `3` when signing is not configured and `-RequireSignature` is used.
+  - `scripts/standalone-installer-admin-files.json` tracks the two shipped-editable
+    files (`web.config`, `appsettings.json`) and the admin-created `logs/**` glob
+    with file:line evidence. `appsettings.Development.json` ships in the MSI as
+    an ordinary application file: it never loads in production and an upgrade
+    overwrites it.
   - `scripts/test-standalone-installer.ps1` covers two paths: `Extract` runs
     `msiexec /a` and SHA-256-compares every file with the input zip (the only allowed
     differences when the build ran with `-Sign` are the entries of the matching
@@ -46,7 +54,13 @@ for its `0.1.x` release line.
     unchanged across the campaign by building `odvgateway-web` from two fresh git
     worktrees (base commit vs `HEAD`), comparing the registered content hash and the
     payload entries, and grepping `build-omp-objects.ps1` plus every `scripts/omp/`
-    helper for any signing reference.
+    helper for signing references (`sign-artifacts.ps1`,
+    `sign-standalone-payload.ps1`, `signtool`, Authenticode, the signing helper,
+    Trusted Signing, and a generic signing call such as `sign`/`signing`).
+    Created worktrees are removed
+    with `git worktree remove --force`; the platform checkout resolves from
+    `-OmpRepositoryRoot`, then `OMP_PLATFORM_ROOT`, then the sibling, and its
+    commit SHA is printed with the hashes.
   - `docs/STANDALONE-INSTALLER.md` documents the toolchain, licence, build,
     administrator-file inventory and preservation rules, install / upgrade /
     downgrade / uninstall, the operator script and the limits of the signature.

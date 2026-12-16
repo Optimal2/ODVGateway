@@ -31,15 +31,6 @@
       ]
     },
     {
-      "path": "appsettings.Development.json",
-      "category": "shipped-editable",
-      "reason": "Active only when ASPNETCORE_ENVIRONMENT=Development (the standard ASP.NET Core CreateBuilder chain). A developer or smoke-test installation may edit it to point at a sibling OpenDocViewer checkout or alternate demo roots; preserve that edit across upgrade and uninstall.",
-      "evidence": [
-        "src/ODVGateway/appsettings.Development.json:1-14",
-        "src/ODVGateway/Program.cs:49 (WebApplication.CreateBuilder follows the standard Development-on-Development-env loading order)"
-      ]
-    },
-    {
       "path": "logs/**",
       "category": "admin-created",
       "reason": "NLog writes to ${basedir}/logs (configurable). The directory is deployment-owned runtime data and must survive upgrade, repair and uninstall so log history is not silently lost. The shipped template only references the directory; no file in it ships.",

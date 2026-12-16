@@ -23,6 +23,8 @@
     per-run output directory under $env:AO_JOB_SCRATCH (preferred) or the
     repository's git-ignored artifacts/standalone-installer-tests/ directory
     (fallback). The test never reuses a run directory across Pester calls.
+    One case omits -OutputDirectory on purpose to cover the default output
+    directory (artifacts/standalone-installer) with -Sign.
 #>
 
 $bsiRepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
@@ -58,7 +60,8 @@ function New-SyntheticPublishZip {
     $payloadRoot = Join-Path $Destination 'payload'
     New-Item -ItemType Directory -Path $payloadRoot -Force | Out-Null
 
-    # Three shipped-editable files the admin-file inventory recognises.
+    # Two shipped-editable files the admin-file inventory recognises, plus
+    # appsettings.Development.json as an ordinary application file.
     @(
         @{ Path = 'web.config'; Content = "<configuration><system.webServer><handlers><add name=`"aspNetCore`" path=`"*`" verb=`"*`" modules=`"AspNetCoreModuleV2`" /></handlers></system.webServer></configuration>`n" },
         @{ Path = 'appsettings.json'; Content = "{`"Logging`":{`"LogLevel`":{`"Default`":`"Information`"}},`"ODVGateway`":{}}" + "`n" },
@@ -144,14 +147,16 @@ function Invoke-BsiBuildScript {
     param(
         [string]$PublishZip,
         [string]$Version,
-        [string]$OutputDirectory,
+        [string]$OutputDirectory = '',
         [hashtable]$ExtraParameters = @{}
     )
 
     $arguments = [ordered]@{
-        PublishZip      = $PublishZip
-        Version         = $Version
-        OutputDirectory = $OutputDirectory
+        PublishZip = $PublishZip
+        Version    = $Version
+    }
+    if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+        $arguments['OutputDirectory'] = $OutputDirectory
     }
     foreach ($key in $ExtraParameters.Keys) {
         $arguments[$key] = $ExtraParameters[$key]

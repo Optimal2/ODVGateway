@@ -80,13 +80,13 @@ pwsh -NoProfile -NonInteractive -File .\scripts\build-standalone-installer.ps1 -
 
 ## Administrator-edited files
 
-The inventory below was checked against the actual `ODVGateway-v0.1.46.zip` release asset. Paths are relative to `INSTALLFOLDER`, which receives the **contents** of the publish output at the zip root. The same list is machine-readable in `scripts/standalone-installer-admin-files.json`. In that file an exact entry takes precedence over a glob, and an `admin-created` glob describes only files absent from the publish zip.
+The inventory below was checked against the actual `ODVGateway-v0.1.46.zip` release asset. Paths are relative to `INSTALLFOLDER`, which receives the **contents** of the publish output at the zip root. The same list is machine-readable in `scripts/standalone-installer-admin-files.json`. In that file an exact entry takes precedence over a glob, and an `admin-created` glob describes only files absent from the publish zip. `appsettings.Development.json` ships in the zip but is an ordinary application file, not part of the inventory: it never loads in production (only with `ASPNETCORE_ENVIRONMENT=Development`).
 
 | Path | In zip? | Category | Evidence that an administrator edits or creates it |
 | --- | --- | --- | --- |
 | `web.config` | Yes | `shipped-editable` | The shipped file ships with `maxUrl="65536"` and `maxQueryString="65536"` so the WebClient `sessiondata` query handoff can carry large case selections (`src/ODVGateway/web.config:42-49`). It does **not** add `Referrer-Policy` or `Content-Security-Policy`; the application middleware is the header's only owner (`src/ODVGateway/web.config:8-35`). Per-deployment tightening of `maxUrl`, `maxQueryString`, `maxAllowedContentLength` and stdout logging happens in this file (`README.md:329-333`, `SECURITY.md:181-187`). |
 | `appsettings.json` | Yes | `shipped-editable` | Per-deployment configuration. Replaces the shipped sample paths with deployment-specific values: `openDocViewerDistPath`, `trustedSourceRoots`, `webClientHandoff.allowedInitiatorUrls`, `AllowedHosts`, `metadataAliases`, `contentSecurityPolicy`, `logDirectory` and the reverse-proxy / forwarded-header / source-transport knobs (`README.md:113-122`, `README.md:308-312`, `README.md:357-366`, `SECURITY.md:210-212`, `src/ODVGateway/appsettings.json:9-15`, `src/ODVGateway/appsettings.json:40-110`). |
-| `appsettings.Development.json` | Yes | `shipped-editable` | Active only when `ASPNETCORE_ENVIRONMENT=Development` (the standard ASP.NET Core `CreateBuilder` chain). A developer or smoke-test installation may edit it to point at a sibling OpenDocViewer checkout or alternate demo roots; preserve that edit across upgrade and uninstall (`src/ODVGateway/appsettings.Development.json:1-14`, `src/ODVGateway/Program.cs:49`). |
+| `appsettings.Development.json` | Yes | ordinary application file | Ships with development-only values and loads only when `ASPNETCORE_ENVIRONMENT=Development`, so an upgrade overwrites it like any other application file. It is intentionally **not** `shipped-editable`: `Permanent` + `NeverOverwrite` would freeze a stale development copy on the machine forever. Deployments that need development values re-apply them after an upgrade. |
 | `logs/**` | No | `admin-created` | NLog writes to `${basedir}/logs` (configurable, `src/ODVGateway/appsettings.json:14`, `:18-19`). The directory is deployment-owned runtime data and must survive upgrade, repair and uninstall so log history is not silently lost. The shipped template only references the directory; no file in it ships. |
 
 The OMP packaging pipeline does **not** ship an `appsettings.json` inside the MSI's payload: `build-repository-objects.ps1` strips `appsettings*.json` files before the immutable artifact payload is zipped (`scripts/omp/build-repository-objects.ps1:569-576`, `Remove-RuntimeConfigurationFilesFromFolder`), and the MSI is built from the GitHub release zip, not the OMP artifact. The `appsettings.json` in the MSI comes from the operator's framework-dependent publish output for that exact release tag. Site-specific values therefore belong in `appsettings.json` overlays, never in the public source tree.
@@ -102,7 +102,7 @@ For each `shipped-editable` exact-path entry, the build script authors a **separ
 
 This is particularly important with WiX `MajorUpgrade`'s default `Schedule="afterInstallValidate"`: `RemoveExistingProducts` then removes the old product before installing the new one. The permanent old component must survive that removal so that the new component encounters and preserves the existing file. Keep the default early schedule; do not attempt to solve this by moving removal later, which imposes stricter component-reference rules. See the WiX [`Component`](https://wixtoolset.org/docs/schema/wxs/component/) and [`MajorUpgrade`](https://wixtoolset.org/docs/schema/wxs/majorupgrade/) references.
 
-The preservation rule deliberately means that even an unedited `web.config`, `appsettings.json` or `appsettings.Development.json` is not automatically refreshed by an MSI upgrade. After each upgrade, the administrator must compare these files with the new release and merge required product changes manually. In particular:
+The preservation rule deliberately means that even an unedited `web.config` or `appsettings.json` is not automatically refreshed by an MSI upgrade. After each upgrade, the administrator must compare these files with the new release and merge required product changes manually. In particular:
 
 - `appsettings.json` defaults can move; new top-level or `ODVGateway:` keys may need merging (`README.md:357-366`).
 - `web.config` request-filtering limits and stdout logging flags may change.
@@ -110,9 +110,9 @@ The preservation rule deliberately means that even an unedited `web.config`, `ap
 
 ### Administrator rules and the extraction comparison
 
-- Edit in place only the three exact `shipped-editable` paths above. Never edit another shipped application file.
-- Back up `web.config`, `appsettings.json`, `appsettings.Development.json` and every deployment-created file under `logs/` before an upgrade. Uninstall is intentionally not a way to remove this deployment-owned data.
-- **No zip file is excluded from the MSI.** The later `msiexec /a` administrative-extraction versus zip byte-comparison must still find every zip file, including `web.config`, both configuration JSON files, and all sample templates. `NeverOverwrite` affects installation over an existing key-path file; it does not remove source files from the administrative image. Therefore the comparison needs no exclusions or special cases.
+- Edit in place only the two exact `shipped-editable` paths above. Never edit another shipped application file.
+- Back up `web.config`, `appsettings.json` and every deployment-created file under `logs/` before an upgrade. Uninstall is intentionally not a way to remove this deployment-owned data. (`appsettings.Development.json` is overwritten by an upgrade like any other application file; re-apply development values afterwards when they are needed.)
+- **No zip file is excluded from the MSI.** The later `msiexec /a` administrative-extraction versus zip byte-comparison must still find every zip file, including `web.config`, `appsettings.json`, `appsettings.Development.json`, and all sample templates. `NeverOverwrite` affects installation over an existing key-path file; it does not remove source files from the administrative image. Therefore the comparison needs no exclusions or special cases.
 - When the build ran with `-Sign`, the only files whose bytes are allowed to differ from the zip are the ones in `ODVGateway-<version>.signed-files.json` with `status` `signed` (today `ODVGateway.dll` and `ODVGateway.exe`). For those, the extracted SHA-256 must equal `sha256After`. Any other difference fails the extraction test.
 
 ## Install, upgrade, uninstall
@@ -131,14 +131,16 @@ For a silent installation with a verbose log:
 msiexec /i .\ODVGateway-X.Y.Z.msi INSTALLFOLDER="C:\Program Files\ODVGateway" /qn /norestart /l*v install.log
 ```
 
-To upgrade, install a newer MSI in the same way. The shared upgrade code `B3C1FF26-5A1B-4D37-B106-A3058CF7ECB0` and WiX `MajorUpgrade` remove the old product version and install the new payload; no separate uninstall is needed. `AllowSameVersionUpgrades="yes"` also makes a separately rebuilt MSI of the same version replace the registered product instead of leaving two side-by-side registrations. The resulting inclusive same-version Upgrade row is the intentional case covered by ICE61, so the project suppresses that single ICE warning; downgrade detection remains enabled. Back up and review deployment-owned files first as described in [Administrator-edited files](#administrator-edited-files). In particular, the preserved `web.config`, `appsettings.json` and `appsettings.Development.json` must be compared with the new release and merged manually when product changes require it.
+To upgrade, install a newer MSI in the same way. The shared upgrade code `B3C1FF26-5A1B-4D37-B106-A3058CF7ECB0` and WiX `MajorUpgrade` remove the old product version and install the new payload; no separate uninstall is needed. `AllowSameVersionUpgrades="yes"` also makes a separately rebuilt MSI of the same version replace the registered product instead of leaving two side-by-side registrations. The resulting inclusive same-version Upgrade row is the intentional case covered by ICE61, so the project suppresses that single ICE warning; downgrade detection remains enabled. Back up and review deployment-owned files first as described in [Administrator-edited files](#administrator-edited-files). In particular, the preserved `web.config` and `appsettings.json` must be compared with the new release and merged manually when product changes require it.
 
 A downgrade is refused by Windows Installer with `A newer version of ODVGateway is already installed. Uninstall it before installing this version.` Do not treat a downgrade as an in-place upgrade. If a rollback is deliberately required, uninstall the newer version first, verify that the administrator-owned files listed above remain intact, and then install the older MSI.
 
-Uninstall through **Settings > Apps > Installed apps**, or run the following with the MSI for the installed version:
+Uninstall through **Settings > Apps > Installed apps**. From a command line, uninstall by the registered ProductCode, not by an MSI file: `ProductCode` is `'*'` in the WiX project, so every build gets a fresh product identity and a rebuilt MSI of the same version does not share the installed product's identity. Read the registered ProductCode from the Uninstall registry key by DisplayName and pass it to `msiexec /x`:
 
 ```powershell
-msiexec /x .\ODVGateway-X.Y.Z.msi
+$product = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+    Where-Object { $_.DisplayName -eq 'ODVGateway' }
+msiexec /x $product.PSChildName
 ```
 
 Add `/qn /norestart` for silent uninstall. Administrator-created and shipped-editable files intentionally survive both upgrade and uninstall; see [Administrator-edited files](#administrator-edited-files) for the exact preservation rules and backup guidance.

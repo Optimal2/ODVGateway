@@ -61,10 +61,12 @@
 .PARAMETER PayloadSignScript
     Optional path to the payload signing helper (created by the WP2 job).
     Defaults to scripts/sign-standalone-payload.ps1 in this repository. With
-    -Sign, the helper is invoked BEFORE the file list is generated; it
-    overwrites first-party binaries in place and writes a JSON array to
-    <work dir>/signed-files.json that is copied next to the MSI. With -Sign
-    and a missing helper the build fails with a clear error.
+    -Sign, the helper is invoked as a child pwsh process BEFORE the file list
+    is generated; it overwrites first-party binaries in place and writes a
+    JSON array to <work dir>/signed-files.json that is copied next to the
+    MSI. With -Sign and a missing helper the build fails with a clear error.
+    A helper exit code 3 (signing not configured with -RequireSignature) is
+    mapped to the StandaloneInstallerSigningNotConfigured error.
 
 .EXAMPLE
     pwsh -NoProfile -NonInteractive -File scripts/build-standalone-installer.ps1 -Tag v0.1.46
@@ -510,30 +512,36 @@ try {
         if (-not (Test-Path -LiteralPath $PayloadSignScript -PathType Leaf)) {
             throw "Payload signing helper was not found at '$PayloadSignScript'. WP2 must create it before -Sign can be used."
         }
-        # The WP2 helper is allowed to declare -RequireSignature or not. Probe the AST
-        # and pass the switch only when the script supports it, so this script does
-        # not fail before WP2's helper exists with the full contract.
+        # The payload helper is allowed to declare -RequireSignature or not.
+        # Probe the AST and pass the switch only when the script supports it.
         $payloadAst = [System.Management.Automation.Language.Parser]::ParseFile($PayloadSignScript, [ref]$null, [ref]$null)
         $payloadParameters = @($payloadAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
-        # PowerShell 7.5+ flattens a splat array of literal tokens into positional
-        # arguments when the call site uses `& $script @array`, so the named
-        # parameters are lost. Build the argument list as a script block string
-        # so each token is parsed at parse time; RequireSignature is then
-        # appended as a bare switch.
-        $payloadArguments = @(
-            '-PayloadDirectory', "'$payloadRoot'",
-            '-SignScript', "'$SignScript'",
-            '-SignedListPath', "'$payloadSignedFiles'"
+        # Run the helper as a child process with one argument per token, so
+        # paths containing spaces or apostrophes survive and the helper's exit
+        # code is the process exit code. Reading $LASTEXITCODE after an
+        # in-process invocation is unreliable under StrictMode (it is unset
+        # in a fresh process), and script-block text breaks on apostrophes.
+        $pwshPath = (Get-Command pwsh -CommandType Application -ErrorAction Stop).Source
+        $payloadProcessArguments = @(
+            '-NoProfile', '-NonInteractive', '-File', $PayloadSignScript,
+            '-PayloadDirectory', $payloadRoot,
+            '-SignScript', $SignScript,
+            '-SignedListPath', $payloadSignedFiles
         )
-        $payloadSwitchText = ''
         if ($RequireSignature -and ('RequireSignature' -in $payloadParameters)) {
-            $payloadSwitchText = ' -RequireSignature'
+            $payloadProcessArguments += '-RequireSignature'
         }
         Write-Host "Signing payload first-party binaries via $PayloadSignScript..."
-        $payloadInvocation = "& '$PayloadSignScript' $($payloadArguments -join ' ')$payloadSwitchText"
-        & ([scriptblock]::Create($payloadInvocation))
-        if ($LASTEXITCODE -ne 0) {
-            throw "Payload signing helper exited with code $LASTEXITCODE."
+        & $pwshPath @payloadProcessArguments
+        $payloadExitCode = $LASTEXITCODE
+        if ($payloadExitCode -eq 3) {
+            throw [System.Management.Automation.ErrorRecord]::new(
+                [InvalidOperationException]::new("Payload signing not configured (helper exited with code 3 for '$payloadRoot')."),
+                'StandaloneInstallerSigningNotConfigured',
+                [System.Management.Automation.ErrorCategory]::ResourceUnavailable, $PayloadSignScript)
+        }
+        if ($payloadExitCode -ne 0) {
+            throw "Payload signing helper exited with code $payloadExitCode."
         }
     }
 

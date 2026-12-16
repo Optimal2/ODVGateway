@@ -51,10 +51,11 @@ function New-TsiRunDirectory {
 function New-TsiSyntheticPublishZip {
     # Mirrors the synthetic zip used by tests/scripts/standalone-installer/
     # BuildStandaloneInstaller.TestHelpers.ps1 but lives in this helpers file
-    # so the e2e suite owns its fixture: the synthetic payload must always
-    # include web.config, appsettings.json and appsettings.Development.json
-    # because the admin-file inventory and the extraction comparison test
-    # both reference them.
+    # so the e2e suite owns its fixture: the synthetic payload always
+    # includes the two shipped-editable files web.config and appsettings.json
+    # the admin-file inventory recognises, plus appsettings.Development.json
+    # as an ordinary application file, because the extraction comparison
+    # test covers every zip file.
     param(
         [string]$Destination,
         [int]$FileCount = 6,

@@ -7,10 +7,13 @@
     Signs the payload files that belong to this repository -- the .dll/.exe
     files whose base name equals the AssemblyName (or the project file name
     when no AssemblyName is set) of a project under src/ in this repository
-    (today ODVGateway.dll and the ODVGateway.exe apphost). The names are
-    derived from the .csproj files, never hard-coded, and no other file
-    (third-party assemblies, runtime files, json, config) is ever passed to
-    the signing helper.
+    (today ODVGateway.dll and the ODVGateway.exe apphost), found at the
+    payload root where dotnet publish puts the application's own assemblies.
+    Subdirectories are never signed, so a planted copy such as
+    sub/ODVGateway.dll is left untouched. The names are derived from the
+    .csproj files, never hard-coded, and no other file (third-party
+    assemblies, runtime files, json, config) is ever passed to the signing
+    helper.
 
     Signing itself is delegated to the external helper
     scripts/deployment/sign-artifacts.ps1 in the sibling OpenModulePlatform
@@ -20,11 +23,21 @@
     resulting Get-AuthenticodeSignature status must be Valid. When signing is
     not configured (missing helper, or the helper's "Trusted Signing is not
     configured" message) the script warns and exits 0 with nothing changed,
-    or fails when -RequireSignature is used.
+    or exits 3 when -RequireSignature is used.
 
     The script refuses a -PayloadDirectory inside the repository's src/,
-    publish/ or any OMP artifact output folder (artifacts/, payload/), so it
-    can never reach the OMP artifact path.
+    publish/ or payload/ folders, inside the real OMP artifact output
+    folders (artifacts/omp-objects/, the default -OutputRoot of
+    scripts/omp/build-repository-objects.ps1, and artifacts/archive/, its
+    legacy package lookup), or exactly at the artifacts/ root, so it can
+    never reach the OMP artifact path. Other folders under artifacts/
+    (notably artifacts/standalone-installer*, where the standalone build
+    extracts its payload) are allowed.
+
+    Exit codes: 0 = first-party binaries signed, or signing not configured
+    (warning, nothing changed, manifest entries "not-configured"); 3 =
+    signing not configured and -RequireSignature was used; any other
+    non-zero code = failure.
 
 .PARAMETER PayloadDirectory
     Directory holding the standalone payload (for example an expanded
@@ -103,10 +116,13 @@ function Get-FirstPartyBinaryBaseNames {
 
 function Assert-PayloadDirectoryAllowed {
     # Refuses a payload directory inside the repository's src/, publish/ or
-    # any OMP artifact output folder (artifacts/, payload/), so payload
-    # signing can never reach the OMP artifact path. Returns the resolved
-    # payload directory. Throws otherwise, including when the directory does
-    # not exist.
+    # payload/ folders, inside the real OMP artifact output folders
+    # (artifacts/omp-objects/ and artifacts/archive/), or exactly at the
+    # artifacts/ root, so payload signing can never reach the OMP artifact
+    # path. Other folders under artifacts/ (notably
+    # artifacts/standalone-installer*, where the standalone build extracts
+    # its payload) are allowed. Returns the resolved payload directory.
+    # Throws otherwise, including when the directory does not exist.
     param(
         [Parameter(Mandatory = $true)]
         [string]$CandidateDirectory,
@@ -121,18 +137,24 @@ function Assert-PayloadDirectoryAllowed {
     $resolvedPayload = (Resolve-Path -LiteralPath $CandidateDirectory).Path.TrimEnd('\', '/')
     $resolvedRoot = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/')
 
-    $refusedRoots = @(
+    $refusedSubtrees = @(
         (Join-Path $resolvedRoot 'src'),
         (Join-Path $resolvedRoot 'publish'),
-        (Join-Path $resolvedRoot 'artifacts'),
-        (Join-Path $resolvedRoot 'payload')
+        (Join-Path $resolvedRoot 'payload'),
+        (Join-Path $resolvedRoot 'artifacts/omp-objects'),
+        (Join-Path $resolvedRoot 'artifacts/archive')
     )
-    foreach ($refused in $refusedRoots) {
+    foreach ($refused in $refusedSubtrees) {
         $refusedFull = [System.IO.Path]::GetFullPath($refused).TrimEnd('\', '/')
         if ($resolvedPayload.Equals($refusedFull, [System.StringComparison]::OrdinalIgnoreCase) -or
             $resolvedPayload.StartsWith($refusedFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Payload directory '$resolvedPayload' is inside the refused repository folder '$refusedFull' (src/, publish/ and OMP artifact output folders are never signed)."
+            throw "Payload directory '$resolvedPayload' is inside the refused repository folder '$refusedFull' (src/, publish/, payload/ and OMP artifact output folders are never signed)."
         }
+    }
+
+    $artifactsRoot = [System.IO.Path]::GetFullPath((Join-Path $resolvedRoot 'artifacts')).TrimEnd('\', '/')
+    if ($resolvedPayload.Equals($artifactsRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Payload directory '$resolvedPayload' is the refused repository artifacts/ root, which holds OMP artifact output. Point -PayloadDirectory at an extracted payload instead."
     }
 
     return $resolvedPayload
@@ -229,7 +251,7 @@ foreach ($name in $firstPartyNames) {
 }
 Write-Host "First-party binary base names: $($firstPartyNames -join ', ')"
 
-$candidates = @(Get-ChildItem -LiteralPath $resolvedPayload -Recurse -File | Where-Object {
+$candidates = @(Get-ChildItem -LiteralPath $resolvedPayload -File | Where-Object {
     ($_.Extension -eq '.dll' -or $_.Extension -eq '.exe') -and
     $firstPartySet.Contains([System.IO.Path]::GetFileNameWithoutExtension($_.Name))
 } | Sort-Object FullName)
@@ -272,7 +294,8 @@ else {
 if (-not [string]::IsNullOrEmpty($skipReason)) {
     $message = "Signing not configured: $skipReason"
     if ($RequireSignature) {
-        throw $message
+        Write-Host $message
+        exit 3
     }
     Write-Warning "$message Files left unsigned."
     $entries = @()
@@ -301,3 +324,5 @@ if (-not [string]::IsNullOrWhiteSpace($SignedListPath)) {
     $json | Set-Content -LiteralPath $SignedListPath -Encoding UTF8
     Write-Host "Signed list: $SignedListPath"
 }
+
+exit 0
