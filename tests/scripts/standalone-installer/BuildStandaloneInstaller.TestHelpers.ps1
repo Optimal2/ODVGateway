@@ -175,48 +175,40 @@ function Invoke-BsiBuildScript {
         $argumentList.Add([string]$arguments[$key])
     }
 
-    $tempOutput = [System.IO.Path]::GetTempFileName()
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = 'pwsh'
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    # ProcessStartInfo.ArgumentList preserves argument boundaries regardless
+    # of whitespace or punctuation in values. Joining into a single Arguments
+    # string made Windows path colons ambiguous for the parameter binder.
+    $startInfo.ArgumentList.Add('-NoProfile')
+    $startInfo.ArgumentList.Add('-NonInteractive')
+    $startInfo.ArgumentList.Add('-File')
+    $startInfo.ArgumentList.Add($bsiBuildScript)
+    foreach ($item in $argumentList) {
+        $startInfo.ArgumentList.Add($item)
+    }
+
+    $process = [System.Diagnostics.Process]::Start($startInfo)
     try {
-        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-        $startInfo.FileName = 'pwsh'
-        $startInfo.UseShellExecute = $false
-        $startInfo.CreateNoWindow = $true
-        $startInfo.RedirectStandardOutput = $true
-        $startInfo.RedirectStandardError = $true
-        # ProcessStartInfo.ArgumentList preserves argument boundaries regardless
-        # of whitespace or punctuation in values. Joining into a single Arguments
-        # string made Windows path colons ambiguous for the parameter binder.
-        $startInfo.ArgumentList.Add('-NoProfile')
-        $startInfo.ArgumentList.Add('-NonInteractive')
-        $startInfo.ArgumentList.Add('-File')
-        $startInfo.ArgumentList.Add($bsiBuildScript)
-        foreach ($item in $argumentList) {
-            $startInfo.ArgumentList.Add($item)
-        }
+        $stdout = $process.StandardOutput.ReadToEnd()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
 
-        $process = [System.Diagnostics.Process]::Start($startInfo)
-        try {
-            $stdout = $process.StandardOutput.ReadToEnd()
-            $stderr = $process.StandardError.ReadToEnd()
-            $process.WaitForExit()
+        $outputBuffer = New-Object 'System.Text.StringBuilder'
+        if (-not [string]::IsNullOrEmpty($stdout)) { [void]$outputBuffer.AppendLine($stdout.TrimEnd()) }
+        if (-not [string]::IsNullOrEmpty($stderr)) { [void]$outputBuffer.AppendLine($stderr.TrimEnd()) }
 
-            $outputBuffer = New-Object 'System.Text.StringBuilder'
-            if (-not [string]::IsNullOrEmpty($stdout)) { [void]$outputBuffer.AppendLine($stdout.TrimEnd()) }
-            if (-not [string]::IsNullOrEmpty($stderr)) { [void]$outputBuffer.AppendLine($stderr.TrimEnd()) }
-
-            return [pscustomobject]@{
-                ExitCode = $process.ExitCode
-                Output   = $outputBuffer.ToString().TrimEnd()
-            }
-        }
-        finally {
-            $process.Dispose()
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Output   = $outputBuffer.ToString().TrimEnd()
         }
     }
     finally {
-        if (Test-Path -LiteralPath $tempOutput) {
-            Remove-Item -LiteralPath $tempOutput -Force -ErrorAction SilentlyContinue
-        }
+        $process.Dispose()
     }
 }
 
@@ -281,14 +273,6 @@ function Test-BsiWixSdkRestorable {
             Output     = ''
         }
     }
-}
-
-function Get-BsiScriptParameterNames {
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile($bsiBuildScript, [ref]$null, [ref]$null)
-    if ($null -eq $ast.ParamBlock) {
-        return @()
-    }
-    return @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
 }
 
 function Invoke-BsiScriptFunction {
