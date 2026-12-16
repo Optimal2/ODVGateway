@@ -41,7 +41,7 @@
 
 .PARAMETER PayloadDirectory
     Directory holding the standalone payload (for example an expanded
-    ODVGateway-<tag>.zip). First-party binaries are found recursively.
+    ODVGateway-<tag>.zip). First-party binaries are taken from the payload root only.
 
 .PARAMETER SignScript
     Path to the external signing helper. Defaults to the sibling

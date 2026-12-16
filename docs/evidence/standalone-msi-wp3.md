@@ -26,7 +26,7 @@ Summary output:
   default output directory; the payload guard allows it)
 - First-party binary base names: `ODVGateway`; first-party files: 2
 - Payload `ODVGateway.dll` and `ODVGateway.exe` signed through the external
-  helper (Trusted Signing profile `optimal2-public`)
+  helper (its configuration stays outside this repository)
 - Generated WiX payload: 12 files, 0 empty directories, 2 shipped-editable files
 - MSI: `artifacts/standalone-installer/ODVGateway-0.1.46.msi`, 589824 bytes
 - MSI SHA-256: `EB8D14F83BB38995455A34837BBF482E0F94B1AB20DCE35B12071D2A8A6B8ED6`
