@@ -107,6 +107,7 @@ Default URLs:
 
 Standalone IIS deployment: see [Standalone IIS Deployment](#standalone-iis-deployment).
 OMP deployment: see [OpenModulePlatform Packaging](#openmoduleplatform-packaging).
+Standalone MSI installer: see [docs/STANDALONE-INSTALLER.md](docs/STANDALONE-INSTALLER.md).
 
 ## Configuration
 
@@ -453,6 +454,7 @@ reporting, and deployment hardening guidance.
 | [tools/appsettings-generator/README.md](tools/appsettings-generator/README.md) | Generate and drift-check a site `appsettings.json` from the shipped sample plus a site profile (not packaged). |
 | [release-notes/](release-notes/) | Per-version release notes (v0.1.39 – v0.1.46). |
 | [docs/reproducible-artifacts.md](docs/reproducible-artifacts.md) | Why checkout line endings are pinned and how to compare OMP artifact packages. |
+| [docs/STANDALONE-INSTALLER.md](docs/STANDALONE-INSTALLER.md) | Standalone MSI installer: WiX 5.0.2 toolchain, signing, administrator-file preservation, install/upgrade/uninstall, what the signature proves. |
 
 ### Published release vs OMP artifact
 

@@ -8,6 +8,51 @@ for its `0.1.x` release line.
 
 ## [Unreleased]
 
+### Added
+
+- Standalone MSI installer tooling, documentation and proof tests, all built around
+  `installer/ODVGateway.Installer.wixproj` (WiX Toolset 5.0.2, MS-RL, no Open Source
+  Maintenance Fee):
+  - `scripts/build-standalone-installer.ps1` builds `ODVGateway-<version>.msi` from a
+    release distribution zip or a release tag; with `-Sign -RequireSignature` it signs
+    first-party binaries first and then the MSI through the sibling
+    OpenModulePlatform clone's `scripts/deployment/sign-artifacts.ps1`, writing the
+    payload's `signed-files.json` next to the MSI.
+  - `scripts/sign-standalone-payload.ps1` discovers the first-party binary names
+    from `src/**/*.csproj` (never hard-coded) and signs each `*.dll`/`*.exe`
+    in-place; refuses a `-PayloadDirectory` inside `src/`, `publish/`, `artifacts/`
+    or `payload/`.
+  - `scripts/standalone-installer-admin-files.json` tracks the three shipped-editable
+    files (`web.config`, `appsettings.json`, `appsettings.Development.json`) and the
+    admin-created `logs/**` glob with file:line evidence.
+  - `scripts/test-standalone-installer.ps1` covers two paths: `Extract` runs
+    `msiexec /a` and SHA-256-compares every file with the input zip (the only allowed
+    differences when the build ran with `-Sign` are the entries of the matching
+    `signed-files.json` with status `signed`, whose extracted hash must equal
+    `sha256After`); `Upgrade` is the elevated install -> upgrade -> repair -> uninstall
+    sequence that proves every administrator file survives and every non-administrator
+    file is removed. Exits `10` (not elevated) and `11` (related product already
+    registered) refuse to touch the machine.
+  - `scripts/test-standalone-installer-signature.ps1` builds with
+    `-Sign -RequireSignature`, requires `Valid` for the MSI and the extracted
+    `ODVGateway.dll` / `ODVGateway.exe`, then flips one bit in copies of both and
+    requires them to no longer be `Valid`; exits `3` when signing is not configured.
+  - `scripts/publish-standalone-installer.ps1` is the operator script that downloads
+    a tagged `ODVGateway-<tag>.zip`, prints its SHA-256, builds the signed MSI,
+    verifies the Authenticode status, and uploads only after that verification. The
+    upload is guarded by `ShouldProcess`; `-WhatIf` rehearses everything except the
+    upload; `-SkipSign` proves the unsigned-MSI refusal path.
+  - `scripts/test-omp-artifact-unchanged.ps1` proves the OMP artifact path is
+    unchanged across the campaign by building `odvgateway-web` from two fresh git
+    worktrees (base commit vs `HEAD`), comparing the registered content hash and the
+    payload entries, and grepping `build-omp-objects.ps1` plus every `scripts/omp/`
+    helper for any signing reference.
+  - `docs/STANDALONE-INSTALLER.md` documents the toolchain, licence, build,
+    administrator-file inventory and preservation rules, install / upgrade /
+    downgrade / uninstall, the operator script and the limits of the signature.
+  - Pester suite `tests/scripts/standalone-installer-e2e/` exercises the extract
+    path end-to-end against a synthetic MSI.
+
 ### Fixed
 
 - `inlineSources.extensions`, `remoteInlineSources.extensions` and the remote cookie-name

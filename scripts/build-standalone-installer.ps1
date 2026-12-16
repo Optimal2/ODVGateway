@@ -515,16 +515,23 @@ try {
         # not fail before WP2's helper exists with the full contract.
         $payloadAst = [System.Management.Automation.Language.Parser]::ParseFile($PayloadSignScript, [ref]$null, [ref]$null)
         $payloadParameters = @($payloadAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+        # PowerShell 7.5+ flattens a splat array of literal tokens into positional
+        # arguments when the call site uses `& $script @array`, so the named
+        # parameters are lost. Build the argument list as a script block string
+        # so each token is parsed at parse time; RequireSignature is then
+        # appended as a bare switch.
         $payloadArguments = @(
-            '-PayloadDirectory', $payloadRoot,
-            '-SignScript', $SignScript,
-            '-SignedListPath', $payloadSignedFiles
+            '-PayloadDirectory', "'$payloadRoot'",
+            '-SignScript', "'$SignScript'",
+            '-SignedListPath', "'$payloadSignedFiles'"
         )
+        $payloadSwitchText = ''
         if ($RequireSignature -and ('RequireSignature' -in $payloadParameters)) {
-            $payloadArguments += '-RequireSignature'
+            $payloadSwitchText = ' -RequireSignature'
         }
         Write-Host "Signing payload first-party binaries via $PayloadSignScript..."
-        & $PayloadSignScript @payloadArguments
+        $payloadInvocation = "& '$PayloadSignScript' $($payloadArguments -join ' ')$payloadSwitchText"
+        & ([scriptblock]::Create($payloadInvocation))
         if ($LASTEXITCODE -ne 0) {
             throw "Payload signing helper exited with code $LASTEXITCODE."
         }
