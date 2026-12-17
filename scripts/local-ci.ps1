@@ -168,15 +168,8 @@ if ($step1Pass) {
             Remove-Item -LiteralPath $localCiTrxRoot -Recurse -Force
         }
         Write-Host ''
-        Write-Host "Running: dotnet test `"$testProjectPath`" --configuration $Configuration --logger `"trx;LogFileName=local-ci-unit.trx`" --results-directory `"$unitTrxDir`""
-        & dotnet test "$testProjectPath" --configuration $Configuration --logger "trx;LogFileName=local-ci-unit.trx" --results-directory "$unitTrxDir"
-        if ($LASTEXITCODE -eq 0) {
-            $step2Pass = $true
-        }
-        else {
-            $step2Message = "dotnet test exited with code $LASTEXITCODE"
-            $overallPass = $false
-        }
+        & (Join-Path $scriptDir 'local-ci-unit.ps1') -Root $repoRoot -Project $testProjectPath -Configuration $Configuration -ResultsDirectory $unitTrxDir
+        $step2Pass = $true
     }
     catch {
         $step2Message = "dotnet test failed: $_"
