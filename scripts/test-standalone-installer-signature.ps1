@@ -90,6 +90,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'standalone-installer-msiexec.ps1')
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:GH_PROMPT_DISABLED = '1'
 
@@ -259,23 +261,11 @@ try {
     $extractRoot = Join-Path $resolvedOutputDirectory ('extract-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $extractRoot -Force | Out-Null
     $logPath = Join-Path $resolvedOutputDirectory ('msiexec-extract-' + $msiItem.BaseName + '.log')
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = 'msiexec.exe'
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.Arguments = ('/a "{0}" /qn /l*v "{1}" TARGETDIR="{2}" /norestart' -f $resolvedMsiPath, $logPath, $extractRoot)
-    $process = [System.Diagnostics.Process]::Start($startInfo)
-    try {
-        $process.WaitForExit()
-        $msiexecExitCode = $process.ExitCode
-    }
-    finally {
-        $process.Dispose()
-    }
-    Write-Host "msiexec /a exit code: $msiexecExitCode"
-    if ($msiexecExitCode -ne 0) {
-        throw "msiexec /a failed with exit code $msiexecExitCode. See $logPath."
-    }
+    Invoke-MsiExec -Description 'msiexec /a' -SuccessExitCodes @(0) -Arguments @(
+        '/a', $resolvedMsiPath,
+        '/qn',
+        '/l*v', $logPath
+    ) -Properties @{ TARGETDIR = $extractRoot }
 
     $payloadRoot = Join-Path $extractRoot 'PFiles64\ODVGateway'
     if (-not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {

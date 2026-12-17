@@ -75,8 +75,8 @@ Describe 'Build standalone installer' {
 
             $extractRoot = Join-Path $runRoot 'admin-image'
             $logPath = Join-Path $runRoot 'msiexec.log'
-            $extractResult = Invoke-MsiexecAdminExtract -MsiPath $msiPath -TargetDirectory $extractRoot -LogPath $logPath
-            $extractResult.ExitCode | Should -Be 0 -Because "msiexec /a failed; see $logPath"
+            # Throws when msiexec fails or does not finish in time.
+            Invoke-MsiexecAdminExtract -MsiPath $msiPath -TargetDirectory $extractRoot -LogPath $logPath
 
             $payloadRoot = Get-BsiAdminImagePayloadRoot -TargetDirectory $extractRoot
             Test-Path -LiteralPath $payloadRoot -PathType Container | Should -BeTrue

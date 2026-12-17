@@ -32,6 +32,8 @@ $bsiBuildScript = Join-Path $bsiRepoRoot 'scripts\build-standalone-installer.ps1
 $bsiWixProject = Join-Path $bsiRepoRoot 'installer\ODVGateway.Installer.wixproj'
 $bsiAdminFileConfig = Join-Path $bsiRepoRoot 'scripts\standalone-installer-admin-files.json'
 
+. (Join-Path $bsiRepoRoot 'scripts\standalone-installer-msiexec.ps1')
+
 function Get-BsiTestRoot {
     if (-not [string]::IsNullOrWhiteSpace($env:AO_JOB_SCRATCH)) {
         return (Join-Path $env:AO_JOB_SCRATCH 'ODVGateway-installer-tests')
@@ -224,23 +226,11 @@ function Invoke-MsiexecAdminExtract {
         [string]$LogPath
     )
 
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = 'msiexec.exe'
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.Arguments = '/a "{0}" /qn /l*v "{1}" TARGETDIR="{2}"' -f $MsiPath, $LogPath, $TargetDirectory
-
-    $process = [System.Diagnostics.Process]::Start($startInfo)
-    try {
-        $process.WaitForExit()
-        return [pscustomobject]@{
-            ExitCode = $process.ExitCode
-            LogPath  = $LogPath
-        }
-    }
-    finally {
-        $process.Dispose()
-    }
+    Invoke-MsiExec -Description 'Administrative installation' -SuccessExitCodes @(0) -Arguments @(
+        '/a', $MsiPath,
+        '/qn',
+        '/l*v', $LogPath
+    ) -Properties @{ TARGETDIR = $TargetDirectory }
 }
 
 function Get-BsiAdminImagePayloadRoot {

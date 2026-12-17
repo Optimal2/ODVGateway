@@ -114,6 +114,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'standalone-installer-msiexec.ps1')
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:GH_PROMPT_DISABLED = '1'
 $odvgatewayUpgradeCode = '{B3C1FF26-5A1B-4D37-B106-A3058CF7ECB0}'
@@ -361,48 +363,6 @@ function Write-PayloadDifferences {
                 Write-Host "  $path"
             }
         }
-    }
-}
-
-function Invoke-MsiExec {
-    param(
-        [string[]]$Arguments,
-        [string]$Description,
-        [hashtable]$Properties = @{},
-        [int[]]$SuccessExitCodes = @(0, 3010)
-    )
-
-    # msiexec expects PROPERTY="value", which ArgumentList would quote as
-    # "PROPERTY=value" when the path contains spaces.
-    $commandLine = foreach ($argument in $Arguments) {
-        if ($argument -match '\s') { '"{0}"' -f $argument }
-        else { $argument }
-    }
-    $propertyArguments = foreach ($property in $Properties.GetEnumerator()) {
-        '{0}="{1}"' -f $property.Key, $property.Value
-    }
-
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = 'msiexec.exe'
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.Arguments = (@($commandLine) + @($propertyArguments) + '/norestart') -join ' '
-
-    $process = [System.Diagnostics.Process]::Start($startInfo)
-    try {
-        $process.WaitForExit()
-        $exitCode = $process.ExitCode
-    }
-    finally {
-        $process.Dispose()
-    }
-
-    Write-Host "$Description exit code: $exitCode"
-    if ($exitCode -notin $SuccessExitCodes) {
-        throw "$Description failed with exit code $exitCode."
-    }
-    if ($exitCode -eq 3010) {
-        Write-Host 'The installer requested a restart; no restart was initiated.'
     }
 }
 
@@ -730,7 +690,6 @@ if ($Mode -eq 'Extract') {
 
 $results = New-Object 'System.Collections.Generic.List[object]'
 $adminStates = New-Object 'System.Collections.Generic.List[object]'
-$installedMsi = $null
 $testFailed = $false
 $failureMessage = ''
 
@@ -765,7 +724,6 @@ try {
         '/qn',
         '/l*v', (Join-Path $runRoot 'current-install.log')
     ) -Properties @{ INSTALLFOLDER = $installRoot }
-    $installedMsi = $currentMsi
     New-AdministratorFiles -InstallRoot $installRoot -Rules $rules -Token $token -States $adminStates
     Assert-AdministratorFiles -Results $results -States $adminStates -Name 'Administrator test files created'
 
@@ -774,7 +732,6 @@ try {
         '/qn',
         '/l*v', (Join-Path $runRoot 'next-upgrade.log')
     ) -Properties @{ INSTALLFOLDER = $installRoot }
-    $installedMsi = $nextMsi
     Assert-AdministratorFiles -Results $results -States $adminStates -Name 'Upgrade preserves administrator files'
 
     Invoke-MsiExec -Description 'Repair upgraded MSI' -Arguments @(
@@ -789,7 +746,6 @@ try {
         '/qn',
         '/l*v', (Join-Path $runRoot 'next-uninstall.log')
     )
-    $installedMsi = $null
     Assert-AdministratorFiles -Results $results -States $adminStates -Name 'Uninstall preserves administrator files'
 
     $remainingMap = Get-PayloadMap -PayloadRoot $installRoot
@@ -804,20 +760,18 @@ catch {
     Write-Host "FAIL: $failureMessage"
 }
 finally {
-    if ($null -ne $installedMsi) {
-        try {
-            Invoke-MsiExec -Description 'Finally uninstall' -Arguments @(
-                '/x', $installedMsi,
-                '/qn',
-                '/l*v', (Join-Path $runRoot 'finally-uninstall.log')
-            )
-            Add-TestResult -Results $results -Name 'Finally uninstall' -Passed $true -Details 'Installed test product removed'
+    try {
+        $removedProducts = @(Remove-AddedProducts -UpgradeCode $odvgatewayUpgradeCode -ProductsBefore $relatedBeforeRun -LogDirectory $runRoot)
+        if ($removedProducts.Count -gt 0) {
+            Add-TestResult -Results $results -Name 'Finally uninstall' -Passed $true -Details "Installed test product removed: $($removedProducts -join ', ')"
         }
-        catch {
-            $testFailed = $true
+    }
+    catch {
+        $testFailed = $true
+        if ([string]::IsNullOrEmpty($failureMessage)) {
             $failureMessage = $_.Exception.Message
-            Add-TestResult -Results $results -Name 'Finally uninstall' -Passed $false -Details $failureMessage
         }
+        Add-TestResult -Results $results -Name 'Finally uninstall' -Passed $false -Details $_.Exception.Message
     }
 
     try {
