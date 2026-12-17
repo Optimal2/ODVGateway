@@ -521,7 +521,8 @@ try {
         # code is the process exit code. Reading $LASTEXITCODE after an
         # in-process invocation is unreliable under StrictMode (it is unset
         # in a fresh process), and script-block text breaks on apostrophes.
-        $pwshPath = (Get-Command pwsh -CommandType Application -ErrorAction Stop).Source
+        # PATH can hold more than one pwsh, for example the Microsoft Store alias.
+        $pwshPath = (Get-Command pwsh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         $payloadProcessArguments = @(
             '-NoProfile', '-NonInteractive', '-File', $PayloadSignScript,
             '-PayloadDirectory', $payloadRoot,
