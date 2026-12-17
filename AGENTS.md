@@ -34,7 +34,10 @@ it supplies TRX files under `offload/` and an `offload.json` plan such as
 `{"projects":{"ODVGateway.Tests":"FullyQualifiedName~Example.Test"}}`.
 The filter runs locally. An empty string skips the local run and an omitted
 project runs in full. Exit 3 runs everything locally. Other nonzero exits
-fail the gate. Build, smoke tests, version checks and Pester stay local.
+fail the gate. For a project in the plan, local `dotnet test --list-tests`
+discovery must succeed and list at least one test. Each listed xUnit name
+(including theory arguments) must have a passing result in the remote or
+local TRX. Build, smoke tests, version checks and Pester stay local.
 
 This is a **public** repository, but its GitHub Actions CI is `workflow_dispatch`-only by deliberate choice — it runs only on manual trigger, not on push (public repos get free Actions, so the trigger is a design choice, not a metering constraint). **The actual pre-push gate is local execution.** Run `scripts/local-ci.ps1` before every push to verify build, unit tests, and smoke tests pass. This catches lockstep breaches and runtime regressions before they reach the shared main branch. Because the repository is public, keep secrets, credentials, and customer-specific configuration out of it.
 

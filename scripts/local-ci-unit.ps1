@@ -47,25 +47,53 @@ function Get-UnitRemainder {
     return $filter
 }
 
-function Assert-UnitResult([string]$Name) {
+function Add-UnitResult([string]$Name, [Collections.Generic.HashSet[string]]$Passed) {
     $trx = New-Object System.Xml.XmlDocument
     $trx.Load((Join-Path $ResultsDirectory $Name))
     $counts = $trx.TestRun.ResultSummary.Counters
     if ([int]$counts.executed -le 0 -or [int]$counts.total -lt [int]$counts.executed) {
         throw "Invalid or zero execution count in $Name."
     }
+    foreach ($row in $trx.TestRun.Results.UnitTestResult) {
+        if ($row.outcome -ceq 'Passed') { [void]$Passed.Add($row.testName) }
+    }
+}
+
+function Assert-UnitInventory([Collections.Generic.HashSet[string]]$Passed) {
+    # VSTest lists xUnit display names, including the arguments of each theory row.
+    # Read every line after the heading so a new namespace cannot escape the check.
+    $language = $env:DOTNET_CLI_UI_LANGUAGE
+    try {
+        $env:DOTNET_CLI_UI_LANGUAGE = 'en-US'
+        $listing = @(& dotnet test $Project --configuration $Configuration --list-tests)
+        if ($LASTEXITCODE -ne 0) { throw "Unit test discovery exited with code $LASTEXITCODE." }
+    }
+    finally { $env:DOTNET_CLI_UI_LANGUAGE = $language }
+    $heading = [Array]::IndexOf($listing, 'The following Tests are available:')
+    if ($heading -lt 0) { throw 'Missing VSTest inventory heading.' }
+    $inventory = @($listing | Select-Object -Skip ($heading + 1) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (!$inventory.Count) { throw 'Empty unit test inventory.' }
+    $missing = @($inventory | Where-Object { !$Passed.Contains($_) })
+    if ($missing.Count) { throw "Missing passing unit test results: $($missing -join ', ')" }
+    Write-Host "Verified $($inventory.Count) locally discovered unit tests."
 }
 
 $remainder = Get-UnitRemainder
+$passed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 if ($null -ne $remainder) {
-    Assert-UnitResult 'remote-unit.trx'
-    if ($remainder.Length -eq 0) { return }
+    Add-UnitResult 'remote-unit.trx' $passed
+    if ($remainder.Length -eq 0) {
+        Assert-UnitInventory $passed
+        return
+    }
 }
-
 $arguments = @('test', $Project, '--configuration', $Configuration,
     '--logger', 'trx;LogFileName=local-ci-unit.trx', '--results-directory', $ResultsDirectory)
 if ($remainder) { $arguments += @('--filter', $remainder) }
 Write-Host "Running: dotnet $($arguments -join ' ')"
 & dotnet @arguments
 if ($LASTEXITCODE -ne 0) { throw "dotnet test exited with code $LASTEXITCODE" }
-if ($remainder) { Assert-UnitResult 'local-ci-unit.trx' }
+if ($remainder) {
+    Add-UnitResult 'local-ci-unit.trx' $passed
+    Assert-UnitInventory $passed
+}
