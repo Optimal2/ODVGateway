@@ -761,7 +761,7 @@ catch {
 }
 finally {
     try {
-        $removedProducts = @(Remove-AddedProducts -UpgradeCode $odvgatewayUpgradeCode -ProductsBefore $relatedBeforeRun -LogDirectory $runRoot)
+        $removedProducts = @(Remove-AddedProducts -UpgradeCode $odvgatewayUpgradeCode -ProductsBefore $relatedBeforeRun -LogDirectory $runRoot -InstallMayBeRunning:$testFailed)
         if ($removedProducts.Count -gt 0) {
             Add-TestResult -Results $results -Name 'Finally uninstall' -Passed $true -Details "Installed test product removed: $($removedProducts -join ', ')"
         }
