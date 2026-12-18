@@ -4,6 +4,67 @@
 
 set -e
 
+# Read the pushed refs from standard input exactly once, before anything else
+# can consume it. Git runs the hook with one "<local ref> <local sha>
+# <remote ref> <remote sha>" line per ref on stdin.
+push_input=""
+push_stdin_readable=1
+push_input=$(cat) || { push_stdin_readable=0; push_input=""; }
+
+# A push that only deletes remote refs carries no new content, so there is
+# nothing for the gate to measure. Skip the gate, printing one line, only
+# when there is at least one ref line and EVERY line is a deletion: four
+# whitespace-separated fields whose local sha (field 2) is all zeros (40 for
+# SHA-1, 64 for SHA-256). Empty or unreadable input, a line that cannot be
+# parsed, or any line with a non-zero local sha (a commit or tag push) runs
+# the whole gate as today.
+push_deletes_only=0
+push_ref_count=0
+if [ "$push_stdin_readable" -eq 1 ] && [ -n "$push_input" ]; then
+    push_deletes_only=1
+    push_nl='
+'
+    push_rest="${push_input}${push_nl}"
+    while [ -n "$push_rest" ]; do
+        push_line=${push_rest%%"$push_nl"*}
+        push_rest=${push_rest#*"$push_nl"}
+        push_stripped=$(printf '%s' "$push_line" | tr -d '[:space:]') || { push_deletes_only=0; break; }
+        if [ -z "$push_stripped" ]; then
+            continue
+        fi
+        push_ref_count=$((push_ref_count + 1))
+        push_field_count=0
+        push_local_sha=""
+        # Unquoted on purpose: split the line into whitespace-separated fields
+        # without touching "$@" (which holds the hook arguments).
+        for push_field in $push_line; do
+            push_field_count=$((push_field_count + 1))
+            if [ "$push_field_count" -eq 2 ]; then
+                push_local_sha=$push_field
+            fi
+        done
+        if [ "$push_field_count" -ne 4 ]; then
+            push_deletes_only=0
+            break
+        fi
+        case "$push_local_sha" in
+            0000000000000000000000000000000000000000|0000000000000000000000000000000000000000000000000000000000000000)
+                ;;
+            *)
+                push_deletes_only=0
+                break
+                ;;
+        esac
+    done
+    if [ "$push_ref_count" -eq 0 ]; then
+        push_deletes_only=0
+    fi
+fi
+if [ "$push_deletes_only" -eq 1 ]; then
+    echo "pre-push: push deletes remote refs only; skipping the local CI gate."
+    exit 0
+fi
+
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 ci_script_unix="$repo_root/scripts/local-ci.ps1"
 

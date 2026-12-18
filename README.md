@@ -423,7 +423,9 @@ Hooks:
   when this repository is not beside one, or the push is blocked. See
   [docs/DEV-SETUP.md](docs/DEV-SETUP.md#local-ci).
 
-The push is blocked if the local CI gate fails. Because this
+The push is blocked if the local CI gate fails. A push that only deletes
+remote branches skips the gate: it carries no new content to verify.
+Because this
 repository's GitHub Actions are `workflow_dispatch`-only by deliberate
 choice — public repositories get free Actions, so the trigger is a
 design choice rather than a metering constraint — the local gate is
