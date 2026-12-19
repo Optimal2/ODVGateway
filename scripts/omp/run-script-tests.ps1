@@ -14,9 +14,11 @@
     Pester 5, and the suites were migrated off it in 2026-09. Pester 3.4.0
     ships inbox with Windows PowerShell 5.1 but is EOL, so the module is
     pinned to an explicit 6.x version instead of floating to whatever a
-    machine happens to carry. Callers invoke this runner via powershell.exe
-    so the parent and spawned child processes share the same engine: the
-    suites stay on Windows PowerShell 5.1 because one suite spawns child
+    machine happens to carry. Callers may invoke this runner with powershell.exe
+    or pwsh: every spawned child process runs under the SAME engine
+    executable as the parent process (measured 2026-12-19: hard-coded
+    powershell.exe children broke suites that need PowerShell 7). One suite
+    spawns its own child
     powershell.exe processes as a Windows requirement -- it is the Pester
     MODULE version that is pinned, not the engine requirement. Pester 6.1.0
     ships a net462 binary and runs on Windows PowerShell 5.1 (verified
@@ -67,8 +69,30 @@
              # omp-pester: allow-all-skipped <reason>
          which turns the failure into a printed warning.
 
+    Parallel mode (-MaxParallel greater than 1) partitions the inventoried
+    suites longest-first across that many hidden, non-interactive child
+    processes under the same engine as the parent and merges their
+    machine-readable results back in the parent, which applies every guard
+    above over the COMBINED result.
+    The .psmodules restore (Ensure-PinnedPester) happens ONCE in the parent
+    before fan-out; children import the pinned module by full path and never
+    restore, so no two processes write the cache concurrently. A crashed or
+    killed child (non-zero exit, missing or partial result file, or an
+    assigned suite that never reported) fails the gate: a missing result is
+    never treated as zero failures. When a child fails, the parent prints the
+    last 300 lines of that child's captured log into its own output (labelled
+    with the child number and its suites), so the reason survives on CI where
+    the TEMP log files are gone. The parent prints per-suite seconds and
+    the wall-clock total, so later runs give before/after numbers per suite.
+
 .EXAMPLE
     powershell.exe -NoProfile -File scripts/omp/run-script-tests.ps1
+
+.EXAMPLE
+    powershell.exe -NoProfile -File scripts/omp/run-script-tests.ps1 -MaxParallel 1
+    Runs every suite sequentially in this process (the historical behavior):
+    no child process is started. Useful for bisecting a failure to a suite
+    without the fan-out, and for machines where process creation is costly.
 #>
 # Invoke-Pester here is the pinned Pester 6.1.0 imported by full path below,
 # not the inbox Pester 3.4.0 the compatibility profile measures; -ExcludePath
@@ -82,7 +106,31 @@ param(
     # whose suites discover no tests (tests/PesterBootstrap.Tests.ps1)
     # without touching the real suites.
     [Parameter(Mandatory = $false)]
-    [string] $TestsPath = ''
+    [string] $TestsPath = '',
+
+    # Maximum number of hidden child processes the suites are
+    # partitioned across. 1 runs every suite sequentially in this process (the
+    # historical behavior, no child process). Higher values split the suites
+    # longest-first so the heavy suites do not land in the same child.
+    # Children run under the same engine executable as this process. Default 3.
+
+    [Parameter(Mandatory = $false)]
+    [int] $MaxParallel = 3,
+
+    # Internal child-mode parameters: the parent fans out by invoking THIS
+    # script once per group with -ChildMode and the three file arguments, so
+    # no new shared file is needed. Never passed by hand.
+    [Parameter(Mandatory = $false, DontShow = $true)]
+    [switch] $ChildMode,
+
+    [Parameter(Mandatory = $false, DontShow = $true)]
+    [string] $ChildTestsPath = '',
+
+    [Parameter(Mandatory = $false, DontShow = $true)]
+    [string] $ChildGroupFile = '',
+
+    [Parameter(Mandatory = $false, DontShow = $true)]
+    [string] $ChildResultFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,6 +147,598 @@ $ErrorActionPreference = 'Stop'
 $script:RequiredPesterVersion = '6.1.0'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot 'pester-bootstrap.ps1')
+
+# Rounded wall seconds from the 2026-12-19 parallel run. Keep the clean
+# provenance baseline: a dirty checkout stops before the expensive export.
+# Unknown suites (including consumer suites) share a small default weight.
+$script:PesterParallelDefaultWeight = 5
+$script:PesterParallelSuiteWeights = @{
+    'Universal-Package-Provenance.Tests.ps1'  = 682
+    'Validate-ComponentVersions.Tests.ps1'    = 245
+    'PesterBootstrap.Tests.ps1'               = 147
+    'ModuleSqlGuardBuildRoots.Tests.ps1'      = 145
+    'PesterParallelRunner.Tests.ps1'          = 122
+    'IsolatedBuildRoot.Tests.ps1'             = 94
+    'Validate-SharedScripts.Tests.ps1'        = 82
+    'ModuleSqlGuardBuildIsolation.Tests.ps1'  = 74
+    'LocalCiSharedFilePropagation.Tests.ps1'  = 61
+    'ModuleSqlValidatorIdentity.Tests.ps1'    = 48
+    'PrePushBranchDeletion.Tests.ps1'         = 33
+    'EmbeddedSqlLineEndings.Tests.ps1'        = 33
+}
+
+function Get-PesterParallelGroups {
+    <#
+    .SYNOPSIS
+        Partitions suite full paths into at most GroupCount groups,
+        longest-first (greedy: heaviest suite goes to the currently lightest
+        group), deterministically.
+    .DESCRIPTION
+        Grouping: no two suites share mutable state, so groups are pure
+        longest-first partitions with no forced co-location (verified
+        2026-12-19 over tests/): environment variables are process-scoped
+        -- each child is its own process under the same engine -- and every suite
+        that sets one restores it in try/finally or AfterEach; every fixture
+        lives under Pester TestDrive or a GUID-suffixed TEMP directory;
+        ModuleSqlGuard suites isolate under TEMP/omp-module-sql-guard
+        per-caller 64-hex-hash subdirectories; DeploymentDriftWebHealth only
+        asserts on loopback URL strings and serves its stub listener on an
+        ephemeral free port; no suite writes to the repository tree, opens a
+        live SQL connection, or binds a fixed port or fixed shared path. A
+        suite that gains shared state must be called out here with a forced
+        group instead of joining this partition.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string[]] $SuitePaths,
+        [Parameter(Mandatory = $true)][int] $GroupCount
+    )
+
+    $weighted = @()
+    foreach ($path in $SuitePaths) {
+        $name = [System.IO.Path]::GetFileName($path)
+        $weight = $script:PesterParallelDefaultWeight
+        if ($script:PesterParallelSuiteWeights.ContainsKey($name)) {
+            $weight = $script:PesterParallelSuiteWeights[$name]
+        }
+        $weighted += [pscustomobject]@{ Path = $path; Name = $name; Weight = $weight }
+    }
+    # Heaviest first; ties broken by file name then full path, so the same
+    # tree always yields the same groups on any machine.
+    $ordered = @($weighted | Sort-Object -Property `
+        @{ Expression = 'Weight'; Descending = $true }, `
+        @{ Expression = 'Name'; Descending = $false }, `
+        @{ Expression = 'Path'; Descending = $false })
+
+    $groups = @()
+    for ($i = 0; $i -lt $GroupCount; $i++) {
+        $groups += [pscustomobject]@{
+            Paths = (New-Object System.Collections.Generic.List[string])
+            Load  = 0
+        }
+    }
+    foreach ($entry in $ordered) {
+        # Strictly-lower wins, so ties stay on the lowest group index.
+        $best = 0
+        for ($i = 1; $i -lt $groups.Count; $i++) {
+            if ($groups[$i].Load -lt $groups[$best].Load) {
+                $best = $i
+            }
+        }
+        $groups[$best].Paths.Add($entry.Path)
+        $groups[$best].Load += $entry.Weight
+    }
+    return ,$groups
+}
+
+function Invoke-PesterParallelChild {
+    <#
+    .SYNOPSIS
+        Runs one assigned suite group in this process and writes the
+        machine-readable result file the parent merges. Exit code 0 means the
+        group was measured and the file is complete -- test outcomes are the
+        parent's verdict, never this code. Exit code 1 means infrastructure:
+        the pin, the group file, the measurement, or the result file itself.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $TestsPath,
+        [Parameter(Mandatory = $true)][string] $GroupFile,
+        [Parameter(Mandatory = $true)][string] $ResultFile,
+        [Parameter(Mandatory = $true)][string] $RequiredVersion
+    )
+
+    # Inbox Utility pre-import (Windows PowerShell 5.1 only; best-effort,
+    # mirrors scripts/local-ci.ps1): on a machine whose PSModulePath also
+    # lists PowerShell 7 module folders, the first use of a Utility function
+    # command inside a Pester container resolves the 7.x copy and fails under
+    # 5.1. Importing the inbox copy by full path up front keeps this child as
+    # robust as the parent. Warn-only: a machine without the inbox copy must
+    # still reach the real gate diagnostics.
+    if ($PSVersionTable.PSVersion.Major -le 5) {
+        try {
+            $inboxUtilityManifest = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1'
+            if (Test-Path -LiteralPath $inboxUtilityManifest -PathType Leaf) {
+                Import-Module $inboxUtilityManifest -Force -ErrorAction Stop
+            }
+            $null = Get-Command Get-FileHash -ErrorAction Stop
+        }
+        catch {
+            Write-Warning ("Inbox Utility pre-import failed, continuing without it: " + $_.Exception.Message)
+        }
+    }
+
+    # Guard 2, like the parent: a foreign Pester.dll cannot be unloaded.
+    $conflict = Get-IncompatiblePesterAssembly -RequiredVersion $RequiredVersion
+    if ($conflict) {
+        Write-Host ('GATE FAIL: ' + (Get-IncompatiblePesterMessage -Conflict $conflict -RequiredVersion $RequiredVersion)) -ForegroundColor Red
+        return 1
+    }
+
+    # Guard 1, read-only: the parent restored the pin ONCE before fan-out, so
+    # this child imports the cache by full path and never restores. A
+    # concurrent Save-Module or cache copy from several children would race on
+    # the same folder; a missing cache here means the parent's restore is gone
+    # and the run cannot be trusted.
+    $childCacheRoot = Join-Path $repoRoot '.psmodules'
+    $pesterModulePath = Get-PinnedPesterCachePath -CacheRoot $childCacheRoot -RequiredVersion $RequiredVersion
+    if (-not $pesterModulePath) {
+        Write-Host ("GATE FAIL: parallel child found no Pester $RequiredVersion in the repository-local cache ($childCacheRoot); the parent restores it once before fan-out, so a missing cache is an infrastructure failure, not a skip.") -ForegroundColor Red
+        return 1
+    }
+    Import-Module (Join-Path $pesterModulePath 'Pester.psd1') -Force
+    $expectedModuleBase = [System.IO.Path]::GetFullPath($pesterModulePath).TrimEnd('\', '/')
+    $loadedPester = Get-Module -Name Pester | Where-Object {
+        [System.IO.Path]::GetFullPath($_.ModuleBase).TrimEnd('\', '/') -ieq $expectedModuleBase
+    } | Select-Object -First 1
+    if (-not $loadedPester -or $loadedPester.Version.ToString() -ne $RequiredVersion) {
+        $loadedText = 'nothing'
+        if ($loadedPester) {
+            $loadedText = $loadedPester.Version.ToString()
+        }
+        Write-Host "GATE FAIL: parallel child expected Pester $RequiredVersion from $pesterModulePath but loaded '$loadedText'." -ForegroundColor Red
+        return 1
+    }
+    $conflict = Get-IncompatiblePesterAssembly -RequiredVersion $RequiredVersion
+    if ($conflict) {
+        Write-Host ('GATE FAIL: parallel child importing Pester ' + $RequiredVersion + ': ' + $conflict) -ForegroundColor Red
+        return 1
+    }
+    $assembly = [PesterConfiguration].Assembly
+    if (-not $assembly.Location.StartsWith(($expectedModuleBase + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "GATE FAIL: parallel child loaded a foreign Pester.dll from '$($assembly.Location)'." -ForegroundColor Red
+        return 1
+    }
+    $dllVersion = $assembly.GetName().Version.ToString()
+
+    if (-not (Test-Path -LiteralPath $GroupFile -PathType Leaf)) {
+        Write-Host "GATE FAIL: parallel child group file not found: $GroupFile." -ForegroundColor Red
+        return 1
+    }
+    # One full suite path per line, written by the parent from its inventory.
+    $assigned = @([System.IO.File]::ReadAllText($GroupFile) -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($assigned.Count -eq 0) {
+        Write-Host "GATE FAIL: parallel child group file holds no suites: $GroupFile." -ForegroundColor Red
+        return 1
+    }
+
+    # Exactly the assigned suites run. The child rediscovers from the same
+    # directory Pester itself would walk (its own walk includes hidden files;
+    # a hidden file passed by path is "not found", measured with 6.1.0) and
+    # excludes every OTHER *.Tests.ps1 the same way the parent does -- by
+    # -like with escaping. Invoke-Pester is handed the directory, never file
+    # paths, so hidden suites run exactly like they do sequentially.
+    $excludedSuitePaths = @([System.IO.Directory]::GetFiles($TestsPath, '*.ps1', [System.IO.SearchOption]::AllDirectories) |
+        Where-Object { $_.EndsWith('.Tests.ps1', [System.StringComparison]::OrdinalIgnoreCase) -and $assigned -notcontains $_ } |
+        ForEach-Object { [System.Management.Automation.WildcardPattern]::Escape($_) })
+
+    $runResult = Invoke-Pester -Path $TestsPath -ExcludePath $excludedSuitePaths -PassThru
+    # Report actual containers, including any unexpected or duplicate paths.
+    # Filtering by assignment here would hide discovery errors from the parent.
+    $entries = foreach ($container in $runResult.Containers) {
+        $path = [string]$container.Item
+        if ($container.Item -is [System.IO.FileSystemInfo]) {
+            $path = $container.Item.FullName
+        }
+        [pscustomobject]@{
+            path    = [System.IO.Path]::GetFullPath($path)
+            result  = [string]$container.Result
+            passed  = $container.PassedCount
+            failed  = $container.FailedCount
+            skipped = $container.SkippedCount
+            notRun  = $container.NotRunCount
+            total   = $container.TotalCount
+            seconds = [Math]::Round($container.Duration.TotalSeconds, 1)
+        }
+    }
+
+    $payload = [pscustomobject]@{
+        version       = 1
+        pesterVersion = $RequiredVersion
+        moduleBase    = $expectedModuleBase
+        dllVersion    = $dllVersion
+        overall       = [string]$runResult.Result
+        failedCount   = $runResult.FailedCount
+        suites        = @($entries)
+    }
+    try {
+        $json = ConvertTo-Json -InputObject $payload -Depth 4
+        [System.IO.File]::WriteAllText($ResultFile, $json, [System.Text.UTF8Encoding]::new($false))
+    }
+    catch {
+        Write-Host ("GATE FAIL: parallel child could not write its result file '$ResultFile': " + $_.Exception.Message) -ForegroundColor Red
+        return 1
+    }
+
+    foreach ($entry in $entries) {
+        Write-Host ('  [child] ' + [System.IO.Path]::GetFileName($entry.path) + ': ' + $entry.seconds + ' s (' + $entry.result + ')')
+    }
+    return 0
+}
+
+function Test-PesterAllowAllSkipped {
+    <#
+    .SYNOPSIS
+        Returns the reason from a suite file's '# omp-pester:
+        allow-all-skipped <reason>' exception line, or '' when the file
+        carries no valid exception. Shared by the parallel parent's guard 7
+        analog (a 'Skipped' result with an exception is not a failure) and its
+        guard 8 analog (the exception prints as a warning instead).
+    #>
+    param([Parameter(Mandatory = $true)][string] $SuitePath)
+
+    $allowAllSkippedPattern = '(?m)^[ \t]*#[ \t]*omp-pester:[ \t]*allow-all-skipped[ \t]+(\S[^\r\n]*?)[ \t]*\r?$'
+    try {
+        $exception = [regex]::Match([System.IO.File]::ReadAllText($SuitePath), $allowAllSkippedPattern)
+    }
+    catch {
+        return ''
+    }
+    if ($exception -and $exception.Success) {
+        return $exception.Groups[1].Value.Trim()
+    }
+    return ''
+}
+
+function Write-PesterChildLogTail {
+    <#
+    .SYNOPSIS
+        Prints the last MaxLines lines of a failed child's captured stdout log
+        (plus its stderr capture when non-empty) into the parent output, so
+        the failure reason survives on CI where the TEMP log files are gone.
+        Each child prints at most once per run: callers share one $Printed
+        hashtable keyed by child index.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][int] $ChildIndex,
+        [Parameter(Mandatory = $true)][string] $LogFile,
+        [Parameter(Mandatory = $true)][string] $ErrFile,
+        [Parameter(Mandatory = $true)][string[]] $SuiteNames,
+        [Parameter(Mandatory = $true)][hashtable] $Printed,
+        [Parameter(Mandatory = $false)][int] $MaxLines = 300
+    )
+
+    if ($Printed.ContainsKey($ChildIndex)) {
+        return
+    }
+    $Printed[$ChildIndex] = $true
+    Write-Host ("===== child " + $ChildIndex + " log (" + ($SuiteNames -join ', ') + "), last " + $MaxLines + " lines: " + $LogFile + " =====")
+    try {
+        if (Test-Path -LiteralPath $LogFile -PathType Leaf) {
+            $lines = [System.IO.File]::ReadAllLines($LogFile)
+            $first = [Math]::Max(0, $lines.Length - $MaxLines)
+            for ($n = $first; $n -lt $lines.Length; $n++) {
+                Write-Host $lines[$n]
+            }
+        }
+        else {
+            Write-Host ("(no stdout log captured: file not found: " + $LogFile + ")")
+        }
+    }
+    catch {
+        Write-Host ("(could not read child log " + $LogFile + ": " + $_.Exception.Message + ")")
+    }
+    try {
+        if ((Test-Path -LiteralPath $ErrFile -PathType Leaf) -and ((Get-Item -LiteralPath $ErrFile).Length -gt 0)) {
+            Write-Host ("----- child " + $ChildIndex + " stderr (" + $ErrFile + ") -----")
+            $errLines = [System.IO.File]::ReadAllLines($ErrFile)
+            $errFirst = [Math]::Max(0, $errLines.Length - $MaxLines)
+            for ($n = $errFirst; $n -lt $errLines.Length; $n++) {
+                Write-Host $errLines[$n]
+            }
+        }
+    }
+    catch {
+        Write-Host ("(could not read child stderr log " + $ErrFile + ": " + $_.Exception.Message + ")")
+    }
+    Write-Host ("===== end child " + $ChildIndex + " log =====")
+}
+
+function Invoke-PesterParallelParent {
+    <#
+    .SYNOPSIS
+        Fans the inventoried suites out across hidden child processes
+        under the same engine as this process, merges their result files,
+        and applies every gate guard over the COMBINED result. Returns 0 on green, 1 on red.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $TestsPath,
+        [Parameter(Mandatory = $true)][System.IO.FileInfo[]] $SuiteFiles,
+        [Parameter(Mandatory = $true)][int] $MaxParallel,
+        [Parameter(Mandatory = $true)][string] $RunnerPath
+    )
+
+    $groupCount = [Math]::Min($MaxParallel, $SuiteFiles.Count)
+    $suitePaths = @($SuiteFiles | ForEach-Object { $_.FullName })
+    $groups = Get-PesterParallelGroups -SuitePaths $suitePaths -GroupCount $groupCount
+
+    Write-Host ("Parallel plan: " + $suitePaths.Count + " suite(s) in " + $groups.Count + " hidden child process(es).")
+    for ($i = 0; $i -lt $groups.Count; $i++) {
+        Write-Host ("  Child " + $i + ": " + $groups[$i].Paths.Count + " suite(s), estimated " + $groups[$i].Load + " s.")
+    }
+
+    # Run state lives under TEMP, never under the repository tree: the gate
+    # measures the tree, and a log or result file inside it would dirty what
+    # the inventory counts. Kept on failure for diagnosis, removed on green.
+    $runDir = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-pester-parallel-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $runDir -Force
+
+    # Children are System.Diagnostics.Process instances, not Start-Process:
+    # Start-Process -PassThru with -RedirectStandardOutput leaves ExitCode
+    # empty on Windows PowerShell 5.1 (measured 2026-12-19: a child exiting 3
+    # reads back with no code, while the same child without redirection reads
+    # 3), and the exit code is exactly how a killed child is told apart from a
+    # clean one. The shape below mirrors Get-GitWorkTreeFileList in
+    # pester-bootstrap.ps1: CreateNoWindow (hidden, never a visible console),
+    # UTF-8 pipes, both streams drained asynchronously from the start so a
+    # verbose child can never fill a pipe and block, then WaitForExit.
+    $wallClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $procs = @()
+    $stdoutTasks = @()
+    $stderrTasks = @()
+    $resultFiles = @()
+    $logFiles = @()
+    $errFiles = @()
+    for ($i = 0; $i -lt $groups.Count; $i++) {
+        $groupFile = Join-Path $runDir ('group-' + $i + '.txt')
+        [System.IO.File]::WriteAllLines($groupFile, $groups[$i].Paths, [System.Text.UTF8Encoding]::new($false))
+        $resultFile = Join-Path $runDir ('result-' + $i + '.json')
+        $resultFiles += $resultFile
+        $logFile = Join-Path $runDir ('child-' + $i + '.log')
+        $logFiles += $logFile
+        $errFile = Join-Path $runDir ('child-' + $i + '.err.log')
+        $errFiles += $errFile
+        # One pre-quoted argument string: every value here is generated, never
+        # user input, and TEMP paths cannot hold a double quote.
+        $childArgs = '-NoProfile -NonInteractive -File "' + $RunnerPath + '" -ChildMode -ChildTestsPath "' + $TestsPath + '" -ChildGroupFile "' + $groupFile + '" -ChildResultFile "' + $resultFile + '"'
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        # Same engine executable as this parent process -- never a hard-coded
+        # powershell.exe, which broke suites that need PowerShell 7 (measured
+        # 2026-12-19: 98 of 200 ODVGateway tests failed under 5.1 children
+        # while the same suites passed 211/211 under pwsh).
+        $startInfo.FileName = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $startInfo.Arguments = $childArgs
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $startInfo.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+        $child = [System.Diagnostics.Process]::Start($startInfo)
+        $procs += $child
+        # Drain both pipes on threadpool tasks from the start; collecting them
+        # only after the process exits, so output volume can never deadlock.
+        $stdoutTasks += $child.StandardOutput.ReadToEndAsync()
+        $stderrTasks += $child.StandardError.ReadToEndAsync()
+    }
+    # Both output streams are already draining asynchronously. WaitForExit
+    # below therefore needs no polling interval or extra five-second delay.
+    $exitCodes = @()
+    for ($i = 0; $i -lt $procs.Count; $i++) {
+        $procs[$i].WaitForExit()
+        [System.IO.File]::WriteAllText($logFiles[$i], $stdoutTasks[$i].Result, [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::WriteAllText($errFiles[$i], $stderrTasks[$i].Result, [System.Text.UTF8Encoding]::new($false))
+        # Read the exit code before Dispose: a disposed Process no longer
+        # answers it, and the code is how a killed child is detected.
+        $exitCodes += $procs[$i].ExitCode
+        $procs[$i].Dispose()
+    }
+    $wallClock.Stop()
+
+    $red = $false
+    # Children whose captured log was already printed into this output.
+    $printedChildLogs = @{}
+    $allEntries = @()
+    for ($i = 0; $i -lt $groups.Count; $i++) {
+        # A crashed or killed child fails the gate, however its exit code
+        # reads: a missing result is never treated as zero failures.
+        if ($exitCodes[$i] -ne 0) {
+            Write-Host ("GATE FAIL: parallel child " + $i + " (" + $groups[$i].Paths.Count + " suite(s)) exited with code " + $exitCodes[$i] + "; its suites were not measured. See " + $logFiles[$i] + ".") -ForegroundColor Red
+            Write-PesterChildLogTail -ChildIndex $i -LogFile $logFiles[$i] -ErrFile $errFiles[$i] -SuiteNames @($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+            $red = $true
+        }
+        $childResult = $null
+        try {
+            $childText = [System.IO.File]::ReadAllText($resultFiles[$i])
+            $childResult = $childText | ConvertFrom-Json
+        }
+        catch {
+            $childResult = $null
+        }
+        if ($null -eq $childResult -or $childResult.version -ne 1 -or
+            $childResult.pesterVersion -ne $script:RequiredPesterVersion -or
+            $childResult.moduleBase -ne $pesterModulePath -or
+            $childResult.dllVersion -ne ($script:RequiredPesterVersion + '.0') -or
+            $childResult.suites -isnot [array] -or $childResult.suites.Count -ne $groups[$i].Paths.Count -or
+            $null -eq $childResult.failedCount -or -not $childResult.overall) {
+            Write-Host ("GATE FAIL: parallel child " + $i + " left a missing or partial result file (" + $resultFiles[$i] + "); its suites were not measured. See " + $logFiles[$i] + ".") -ForegroundColor Red
+            Write-PesterChildLogTail -ChildIndex $i -LogFile $logFiles[$i] -ErrFile $errFiles[$i] -SuiteNames @($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+            $red = $true
+            continue
+        }
+        if ($childResult.overall -ne 'Passed' -or $childResult.failedCount -ne 0) {
+            Write-Host "GATE FAIL: parallel child $i overall Pester result '$($childResult.overall)', FailedCount $($childResult.failedCount). See $($logFiles[$i])." -ForegroundColor Red
+            Write-PesterChildLogTail -ChildIndex $i -LogFile $logFiles[$i] -ErrFile $errFiles[$i] -SuiteNames @($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+            $red = $true
+        }
+        foreach ($entry in $childResult.suites) {
+            $invalidCounts = @('passed', 'failed', 'skipped', 'notRun', 'total' | Where-Object {
+                ($entry.$_ -isnot [int] -and $entry.$_ -isnot [long]) -or $entry.$_ -lt 0
+            })
+            if ($invalidCounts.Count -or -not $entry.path -or -not $entry.result -or $null -eq $entry.seconds -or
+                ($entry.passed + $entry.failed + $entry.skipped + $entry.notRun) -ne $entry.total) {
+                Write-Host "GATE FAIL: parallel child $i reported a partial suite result. See $($resultFiles[$i])." -ForegroundColor Red
+                Write-PesterChildLogTail -ChildIndex $i -LogFile $logFiles[$i] -ErrFile $errFiles[$i] -SuiteNames @($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+                $red = $true
+                continue
+            }
+            if (@($groups[$i].Paths | Where-Object { $_ -ieq [string]$entry.path }).Count -eq 0) {
+                Write-Host ("GATE FAIL: parallel child " + $i + " reported an unassigned suite '" + $entry.path + "'; the result file cannot be trusted (" + $resultFiles[$i] + ").") -ForegroundColor Red
+                Write-PesterChildLogTail -ChildIndex $i -LogFile $logFiles[$i] -ErrFile $errFiles[$i] -SuiteNames @($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+                $red = $true
+                continue
+            }
+            $entry | Add-Member -NotePropertyName 'child' -NotePropertyValue $i
+            $allEntries += $entry
+        }
+        $reportedPaths = @($childResult.suites | ForEach-Object { [string]$_.path })
+        foreach ($assignedPath in $groups[$i].Paths) {
+            if ($reportedPaths -notcontains $assignedPath) {
+                Write-Host ("GATE FAIL: parallel child " + $i + " never reported its assigned suite '" + $assignedPath + "' (crashed or killed mid-run). See " + $logFiles[$i] + ".") -ForegroundColor Red
+                Write-PesterChildLogTail -ChildIndex $i -LogFile $logFiles[$i] -ErrFile $errFiles[$i] -SuiteNames @($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+                $red = $true
+            }
+        }
+    }
+
+    # Guard 7 analog: every suite's own result must be 'Passed' -- covers a
+    # container that failed before or during its run, per suite. A suite whose
+    # result is 'Skipped' and whose file carries the allow-all-skipped
+    # exception is not a failure here; guard 8 below reports it as a warning,
+    # exactly like the sequential overall-'Passed' run does.
+    foreach ($entry in $allEntries) {
+        if ($entry.result -eq 'Passed') {
+            continue
+        }
+        if ($entry.result -eq 'Skipped' -and [string]$entry.path -ne '' -and (Test-PesterAllowAllSkipped -SuitePath ([string]$entry.path)) -ne '') {
+            continue
+        }
+        Write-Host "GATE FAIL: suite '$($entry.path)' did not pass (result '$($entry.result)'); child $($entry.child), see $($logFiles[$entry.child])." -ForegroundColor Red
+        Write-PesterChildLogTail -ChildIndex $entry.child -LogFile $logFiles[$entry.child] -ErrFile $errFiles[$entry.child] -SuiteNames @($groups[$entry.child].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+        $red = $true
+    }
+
+    $passedTotal = 0
+    $failedTotal = 0
+    $skippedTotal = 0
+    $notRunTotal = 0
+    $totalTotal = 0
+    $secondsSum = 0
+    foreach ($entry in $allEntries) {
+        $passedTotal += [int]$entry.passed
+        $failedTotal += [int]$entry.failed
+        $skippedTotal += [int]$entry.skipped
+        $notRunTotal += [int]$entry.notRun
+        $totalTotal += [int]$entry.total
+        $secondsSum += [double]$entry.seconds
+    }
+    if ($passedTotal -eq 0) {
+        Write-Host "GATE FAIL: Pester ran 0 passing tests. A green exit from zero assertions proves nothing." -ForegroundColor Red
+        $red = $true
+    }
+
+    # Guard 5 analog: the containers that ran are exactly the suite files
+    # found, by path, across all children.
+    $ranPaths = @($allEntries | ForEach-Object { $_.path })
+    $inventoryPaths = @($suitePaths)
+    $notRun = @($inventoryPaths | Where-Object { $ranPaths -notcontains $_ })
+    $unexpected = @($ranPaths | Where-Object { $inventoryPaths -notcontains $_ })
+    if ($notRun.Count -gt 0 -or $unexpected.Count -gt 0 -or $ranPaths.Count -ne $inventoryPaths.Count) {
+        Write-Host "GATE FAIL: $($inventoryPaths.Count) suite file(s) match *.Tests.ps1 under $TestsPath, but $($ranPaths.Count) container(s) ran across $($groups.Count) child process(es)." -ForegroundColor Red
+        foreach ($missingPath in $notRun) {
+            for ($c = 0; $c -lt $groups.Count; $c++) {
+                if (@($groups[$c].Paths | Where-Object { $_ -ieq $missingPath }).Count -gt 0) {
+                    Write-PesterChildLogTail -ChildIndex $c -LogFile $logFiles[$c] -ErrFile $errFiles[$c] -SuiteNames @($groups[$c].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+                }
+            }
+        }
+        foreach ($path in $notRun) {
+            Write-Host "  - found but did not run: $path" -ForegroundColor Red
+        }
+        foreach ($path in $unexpected) {
+            Write-Host "  - ran but was not found: $path" -ForegroundColor Red
+        }
+        $red = $true
+    }
+
+    # Guard 6 analog: every container ran at least one test.
+    $emptySuites = @($allEntries | Where-Object { [int]$_.total -eq 0 })
+    if ($emptySuites.Count -gt 0) {
+        Write-Host "GATE FAIL: $($emptySuites.Count) suite file(s) ran zero tests (an emptied Describe, or tests removed or renamed away):" -ForegroundColor Red
+        foreach ($entry in $emptySuites) {
+            Write-PesterChildLogTail -ChildIndex $entry.child -LogFile $logFiles[$entry.child] -ErrFile $errFiles[$entry.child] -SuiteNames @($groups[$entry.child].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+            Write-Host "  - $($entry.path)" -ForegroundColor Red
+        }
+        $red = $true
+    }
+
+    # Guard 8 analog: every container passed at least one test, unless the
+    # suite file carries the explicit exception with a reason.
+    $unprovenSuites = @()
+    foreach ($entry in $allEntries) {
+        if ([int]$entry.passed -gt 0) {
+            continue
+        }
+        $reason = Test-PesterAllowAllSkipped -SuitePath ([string]$entry.path)
+        if ($reason -ne '') {
+            Write-Host ("WARNING: " + $entry.path + " passed no test (skipped: " + $entry.skipped + "); allowed by its omp-pester: allow-all-skipped exception: " + $reason) -ForegroundColor Yellow
+            continue
+        }
+        $unprovenSuites += $entry
+    }
+    if ($unprovenSuites.Count -gt 0) {
+        Write-Host "GATE FAIL: $($unprovenSuites.Count) suite file(s) passed no test (every test skipped or not run):" -ForegroundColor Red
+        foreach ($entry in $unprovenSuites) {
+            Write-PesterChildLogTail -ChildIndex $entry.child -LogFile $logFiles[$entry.child] -ErrFile $errFiles[$entry.child] -SuiteNames @($groups[$entry.child].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
+            Write-Host "  - $($entry.path) (skipped: $($entry.skipped), not run: $($entry.notRun))" -ForegroundColor Red
+        }
+        Write-Host "Make the suite run a test here, or add '# omp-pester: allow-all-skipped <reason>' to the suite file when skipping everything is correct in some environment." -ForegroundColor Red
+        $red = $true
+    }
+
+    Write-Host 'Suite durations (seconds, per suite file):'
+    foreach ($entry in @($allEntries | Sort-Object -Property path)) {
+        Write-Host ('  ' + [System.IO.Path]::GetFileName([string]$entry.path) + ': ' + $entry.seconds + ' s (child ' + $entry.child + ', ' + $entry.result + ')')
+    }
+    Write-Host ("Suites: " + $suitePaths.Count + "; Passed: " + $passedTotal + "; Failed: " + $failedTotal + "; Skipped: " + $skippedTotal + "; NotRun: " + $notRunTotal + "; Total: " + $totalTotal)
+    $wallSeconds = [Math]::Round($wallClock.Elapsed.TotalSeconds, 1)
+    $sumSeconds = [Math]::Round($secondsSum, 1)
+    Write-Host ("Suite time (sum): " + $sumSeconds + " s; Wall clock: " + $wallSeconds + " s; Children: " + $groups.Count)
+
+    if ($failedTotal -gt 0) {
+        Write-Host "GATE FAIL: Pester reported $failedTotal failed test(s)." -ForegroundColor Red
+        $red = $true
+    }
+    if ($red) {
+        return 1
+    }
+    try {
+        Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction Stop
+    }
+    catch {
+        Write-Warning ("Parallel run directory could not be removed: $runDir ($($_.Exception.Message))")
+    }
+    return 0
+}
+
+# Child entry point: the parent invokes this script with -ChildMode for one
+# suite group. Dispatched here, after the function definitions above and
+# before the parent's own pin, so a child never restores the module cache.
+if ($ChildMode) {
+    exit (Invoke-PesterParallelChild -TestsPath $ChildTestsPath -GroupFile $ChildGroupFile -ResultFile $ChildResultFile -RequiredVersion $script:RequiredPesterVersion)
+}
+
+if ($MaxParallel -lt 1) {
+    $MaxParallel = 1
+}
 
 # Guard 2: a Pester.dll of another version is already loaded in this process.
 $conflict = Get-IncompatiblePesterAssembly -RequiredVersion $script:RequiredPesterVersion
@@ -160,6 +800,12 @@ if ($suiteFiles.Count -eq 0) {
     exit 1
 }
 
+if ($MaxParallel -gt 1 -and $suiteFiles.Count -gt 1) {
+    exit (Invoke-PesterParallelParent -TestsPath $testsPath -SuiteFiles $suiteFiles -MaxParallel $MaxParallel -RunnerPath $PSCommandPath)
+}
+
+# Sequential mode (-MaxParallel 1, or a single suite): the historical behavior,
+# one Invoke-Pester over the inventoried directory in this process.
 # Exactly the inventoried suites run -- never a suite that only a directory
 # scan would find, such as a *.Tests.ps1 copied into build output. Pester is
 # given the directory (its own walk includes hidden files; a hidden file passed
@@ -169,7 +815,17 @@ $inventoriedSuitePaths = @($suiteFiles | ForEach-Object { $_.FullName })
 $excludedSuitePaths = @([System.IO.Directory]::GetFiles($testsPath, '*.ps1', [System.IO.SearchOption]::AllDirectories) |
     Where-Object { $_.EndsWith('.Tests.ps1', [System.StringComparison]::OrdinalIgnoreCase) -and $inventoriedSuitePaths -notcontains $_ } |
     ForEach-Object { [System.Management.Automation.WildcardPattern]::Escape($_) })
+$wallClock = [System.Diagnostics.Stopwatch]::StartNew()
 $results = Invoke-Pester -Path $testsPath -ExcludePath $excludedSuitePaths -PassThru
+$wallClock.Stop()
+$secondsSum = 0
+Write-Host 'Suite durations (seconds, per suite file):'
+foreach ($container in $results.Containers) {
+    $seconds = [Math]::Round($container.Duration.TotalSeconds, 1)
+    $secondsSum += $seconds
+    Write-Host ('  ' + [System.IO.Path]::GetFileName([string]$container.Item) + ': ' + $seconds + ' s (' + $container.Result + ')')
+}
+Write-Host ('Suite time (sum): ' + [Math]::Round($secondsSum, 1) + ' s; Wall clock: ' + [Math]::Round($wallClock.Elapsed.TotalSeconds, 1) + ' s; Children: 0')
 
 if ($results.Result -ne 'Passed') {
     Write-Host "GATE FAIL: overall Pester result is '$($results.Result)', not 'Passed' (a container failed before or during its run)." -ForegroundColor Red
