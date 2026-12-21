@@ -167,23 +167,29 @@ $script:RequiredPesterVersion = '6.1.0'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot 'pester-bootstrap.ps1')
 
-# Rounded wall seconds from parallel runs. Keep the clean
-# provenance baseline: a dirty checkout stops before the expensive export.
-# Unknown suites (including consumer suites) share a small default weight.
 $script:PesterParallelDefaultWeight = 5
+# Median wall seconds per suite from three parallel runs at 394eb3d9 (2026-12-20, campaign omp-pester-exporttest-under-400s, s3b-data); measured under load, so only the ratios matter.
+# Unlisted suites (including consumer suites) share the default weight.
 $script:PesterParallelSuiteWeights = @{
-    'Universal-Package-Provenance.Tests.ps1'  = 682
-    'Validate-ComponentVersions.Tests.ps1'    = 245
-    'PesterParallelRunner.Tests.ps1'          = 176
-    'PesterBootstrap.Tests.ps1'               = 147
-    'ModuleSqlGuardBuildRoots.Tests.ps1'      = 145
-    'IsolatedBuildRoot.Tests.ps1'             = 94
-    'Validate-SharedScripts.Tests.ps1'        = 82
-    'ModuleSqlGuardBuildIsolation.Tests.ps1'  = 74
-    'LocalCiSharedFilePropagation.Tests.ps1'  = 61
-    'ModuleSqlValidatorIdentity.Tests.ps1'    = 48
-    'PrePushBranchDeletion.Tests.ps1'         = 33
-    'EmbeddedSqlLineEndings.Tests.ps1'        = 33
+    'Universal-Package-Provenance.Tests.ps1'  = 350
+    'Validate-ComponentVersions.Tests.ps1'    = 162
+    'PesterParallelRunner.Tests.ps1'          = 152
+    'PesterBootstrap.Tests.ps1'               = 118
+    'ModuleSqlGuardBuildIsolation.Tests.ps1'  = 94
+    'ModuleSqlGuardBuildRoots.Tests.ps1'      = 71
+    'Validate-SharedScripts.Tests.ps1'        = 62
+    'LocalCiSharedFilePropagation.Tests.ps1'  = 36
+    'ModuleSqlValidatorIdentity.Tests.ps1'    = 28
+    'PrePushBranchDeletion.Tests.ps1'         = 28
+    'EmbeddedSqlLineEndings.Tests.ps1'        = 25
+    'IsolatedBuildRoot.Tests.ps1'             = 23
+    'Assert-TestsExecuted.Tests.ps1'          = 18
+    'SyncSharedFiles.Tests.ps1'               = 18
+    'Get-CiVersionMatrix.Tests.ps1'           = 15
+    'List-SharedConsumers.Tests.ps1'          = 15
+    'SafeToClean.Tests.ps1'                   = 14
+    'ArtifactPackageZipEntryNames.Tests.ps1'  = 13
+    'TimeZoneValidatorRegression.Tests.ps1'   = 13
 }
 
 function Get-PesterParallelGroups {
