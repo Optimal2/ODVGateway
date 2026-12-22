@@ -168,13 +168,13 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot 'pester-bootstrap.ps1')
 
 $script:PesterParallelDefaultWeight = 5
-# Median wall seconds per suite from three parallel runs at 394eb3d9 (2026-12-20, campaign omp-pester-exporttest-under-400s, s3b-data); measured under load, so only the ratios matter.
+# Round 4 A/B ratios set Validate-ComponentVersions=184, PesterParallelRunner=81 and PesterBootstrap=122; other values are the prior three-run medians.
 # Unlisted suites (including consumer suites) share the default weight.
 $script:PesterParallelSuiteWeights = @{
     'Universal-Package-Provenance.Tests.ps1'  = 350
-    'Validate-ComponentVersions.Tests.ps1'    = 162
-    'PesterParallelRunner.Tests.ps1'          = 152
-    'PesterBootstrap.Tests.ps1'               = 118
+    'Validate-ComponentVersions.Tests.ps1'    = 184
+    'PesterParallelRunner.Tests.ps1'          = 81
+    'PesterBootstrap.Tests.ps1'               = 122
     'ModuleSqlGuardBuildIsolation.Tests.ps1'  = 94
     'ModuleSqlGuardBuildRoots.Tests.ps1'      = 71
     'Validate-SharedScripts.Tests.ps1'        = 62
