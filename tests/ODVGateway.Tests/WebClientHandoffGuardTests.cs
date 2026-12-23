@@ -194,6 +194,60 @@ public sealed class WebClientHandoffGuardTests
         Assert.Contains("1 valid entries remain", warning);
     }
 
+    [Theory]
+    [InlineData("https://*.example.se")]
+    [InlineData("ftp://webclient.example")]
+    [InlineData("https://")]
+    public void Validate_SchemeSeparatorEntryThatIsNotAnHttpAbsoluteUri_IsInvalidAndFailsClosed(string invalidEntry)
+    {
+        var logger = new ListLogger<WebClientHandoffGuard>();
+        var guard = CreateGuard(allowedInitiatorUrls: [invalidEntry], logger: logger);
+        var status = guard.GetInitiatorConfigurationStatus();
+
+        Assert.Equal(0, status.ValidCount);
+        Assert.Equal([invalidEntry], status.InvalidEntries);
+        Assert.True(status.FailsClosed);
+
+        var request = CreateRequest();
+        request.Headers.Referer = "https://anything.example/app";
+        var result = guard.Validate(request);
+
+        Assert.False(result.IsAllowed);
+        Assert.Equal(1, guard.RejectedCount);
+
+        var warning = Assert.Single(logger.Warnings);
+        Assert.Contains(invalidEntry, warning);
+        Assert.Contains("only entries that cannot be parsed", warning);
+    }
+
+    [Fact]
+    public void Validate_MixedValidAndWildcardSchemeEntry_KeepsValidEntryAndLogsWildcardAsInvalid()
+    {
+        const string wildcardEntry = "https://*.example.se";
+        var logger = new ListLogger<WebClientHandoffGuard>();
+        var guard = CreateGuard(
+            allowedInitiatorUrls: [AllowedInitiator, wildcardEntry],
+            logger: logger);
+
+        var status = guard.GetInitiatorConfigurationStatus();
+        Assert.Equal(1, status.ValidCount);
+        Assert.Equal([wildcardEntry], status.InvalidEntries);
+        Assert.False(status.FailsClosed);
+
+        var allowedRequest = CreateRequest();
+        allowedRequest.Headers.Referer = $"{AllowedInitiator}/app";
+        Assert.True(guard.Validate(allowedRequest).IsAllowed);
+
+        var rejectedRequest = CreateRequest();
+        rejectedRequest.Headers.Referer = "https://evil.example/app";
+        Assert.False(guard.Validate(rejectedRequest).IsAllowed);
+
+        var warning = Assert.Single(logger.Warnings);
+        Assert.Contains(wildcardEntry, warning);
+        Assert.DoesNotContain(AllowedInitiator, warning);
+        Assert.Contains("1 valid entries remain", warning);
+    }
+
     [Fact]
     public void Validate_IntentionallyEmptyAllowedInitiatorUrls_AllowsWithoutLogging()
     {
@@ -293,6 +347,18 @@ public sealed class WebClientHandoffGuardTests
         Assert.Equal(4, status.ValidCount);
         Assert.Empty(status.InvalidEntries);
         Assert.False(status.FailsClosed);
+    }
+
+    [Fact]
+    public void GetInitiatorConfigurationStatus_WildcardSchemeEntry_CountsInvalidAndFailsClosed()
+    {
+        var guard = CreateGuard(allowedInitiatorUrls: ["https://*.example.se"]);
+
+        var status = guard.GetInitiatorConfigurationStatus();
+
+        Assert.Equal(0, status.ValidCount);
+        Assert.Equal(["https://*.example.se"], status.InvalidEntries);
+        Assert.True(status.FailsClosed);
     }
 
     [Fact]

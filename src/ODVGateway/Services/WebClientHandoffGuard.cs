@@ -38,10 +38,12 @@ public sealed class WebClientHandoffGuard
     /// </summary>
     /// <remarks>
     /// Blank entries are ignored and never count as configured or invalid. A
-    /// relative entry (<c>/path</c>) or a host-only entry (<c>host[:port]</c>) is
-    /// classified as valid when it parses against an http(s) origin, matching
-    /// how <see cref="Validate"/> resolves it for a real request; absolute
-    /// entries must be http(s) URIs.
+    /// relative entry (<c>/path</c>) or a host-only entry (<c>host[:port]</c>)
+    /// is classified as valid when it parses against an http(s) origin with a
+    /// plausible host, matching how <see cref="Validate"/> resolves it for a
+    /// real request. An entry that contains a scheme separator (<c>://</c>)
+    /// must parse as an absolute http(s) URI with a plausible host; otherwise
+    /// it is invalid and the host-only fallback is never applied to it.
     /// </remarks>
     public InitiatorConfigurationStatus GetInitiatorConfigurationStatus()
     {
@@ -209,21 +211,57 @@ public sealed class WebClientHandoffGuard
 
     private static AllowedInitiator? NormalizeAllowedInitiator(string scheme, string host, string trimmed)
     {
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) && IsHttpUri(absolute))
+        // An entry that carries a scheme separator is an absolute URL and is
+        // only valid when it parses as an http(s) URI with a plausible host.
+        // Without this rule, entries such as "https://*.example.se" fall
+        // through to the host-only branch, where "{scheme}://https://*.example.se"
+        // can parse with the host "https" and silently count as valid.
+        if (trimmed.Contains("://", StringComparison.Ordinal))
         {
-            return AllowedInitiator.FromUri(absolute);
+            return Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) &&
+                IsHttpUri(absolute) &&
+                IsPlausibleHost(absolute.Host)
+                ? AllowedInitiator.FromUri(absolute)
+                : null;
         }
 
         if (trimmed.StartsWith("/", StringComparison.Ordinal))
         {
-            return Uri.TryCreate($"{scheme}://{host}{trimmed}", UriKind.Absolute, out var relativeToGateway)
+            return Uri.TryCreate($"{scheme}://{host}{trimmed}", UriKind.Absolute, out var relativeToGateway) &&
+                IsHttpUri(relativeToGateway) &&
+                IsPlausibleHost(relativeToGateway.Host)
                 ? AllowedInitiator.FromUri(relativeToGateway)
                 : null;
         }
 
-        return Uri.TryCreate($"{scheme}://{trimmed}", UriKind.Absolute, out var hostOnly) && IsHttpUri(hostOnly)
+        return Uri.TryCreate($"{scheme}://{trimmed}", UriKind.Absolute, out var hostOnly) &&
+            IsHttpUri(hostOnly) &&
+            IsPlausibleHost(hostOnly.Host)
             ? AllowedInitiator.FromUri(hostOnly)
             : null;
+    }
+
+    private static bool IsPlausibleHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host) ||
+            host.Contains('*') ||
+            host.IndexOfAny(['/', '\\', '@', '?', '#']) >= 0)
+        {
+            return false;
+        }
+
+        foreach (var character in host)
+        {
+            if (char.IsWhiteSpace(character) || char.IsControl(character))
+            {
+                return false;
+            }
+        }
+
+        var checkableHost = host.StartsWith('[') && host.EndsWith(']')
+            ? host[1..^1]
+            : host;
+        return Uri.CheckHostName(checkableHost) != UriHostNameType.Unknown;
     }
 
     private static bool TryMatchHeader(
@@ -318,11 +356,13 @@ public sealed class WebClientHandoffGuard
 /// entries as returned by <see cref="WebClientHandoffGuard.GetInitiatorConfigurationStatus"/>.
 /// </summary>
 /// <param name="ValidCount">
-/// Number of non-blank configured entries that parse to an http(s) initiator.
-/// Blank entries are ignored, and duplicate entries are counted per configured
-/// entry. Relative (<c>/path</c>) and host-only (<c>host[:port]</c>) entries
-/// are resolved against an https origin, the same way <see cref="WebClientHandoffGuard.Validate"/>
-/// resolves them for a real http(s) request.
+/// Number of non-blank configured entries that parse to an http(s) initiator
+/// with a plausible host. Blank entries are ignored, and duplicate entries are
+/// counted per configured entry. Relative (<c>/path</c>) and host-only
+/// (<c>host[:port]</c>) entries are resolved against an https origin, the same
+/// way <see cref="WebClientHandoffGuard.Validate"/> resolves them for a real
+/// http(s) request. An entry containing <c>://</c> must parse as an absolute
+/// http(s) URI and never falls back to host-only resolution.
 /// </param>
 /// <param name="InvalidEntries">
 /// Trimmed configured entry texts that cannot be parsed, in configuration order
