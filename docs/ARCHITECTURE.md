@@ -66,7 +66,7 @@ registered as singletons in `Program.cs`.
 | Host and endpoints | `Program.cs` | Middleware pipeline, endpoint mapping, `/source` proxy, `/source-pack` writer, startup validation. |
 | Options | `Options/ODVGatewayOptions.cs` | The `ODVGateway` configuration section and its defaults. |
 | Models | `Models/WebClientModels.cs`, `Models/GatewaySession.cs`, `Models/OpenDocViewerBundleModels.cs` | WebClient input shapes, the stored session, the viewer bundle shape. |
-| `WebClientHandoffGuard` | `Services/WebClientHandoffGuard.cs` | Checks `Referer`/`Origin` against `webClientHandoff.allowedInitiatorUrls`; classifies entries and fails closed when none parses. |
+| `WebClientHandoffGuard` | `Services/WebClientHandoffGuard.cs` | Checks `Referer`/`Origin` against `webClientHandoff.allowedInitiatorUrls`; an entry containing `://` counts only as an absolute http(s) URL with a plausible host (the host-only fallback applies only to entries without `://`); fails closed when none parses. |
 | `WebClientPrepReader` | `Services/WebClientPrepReader.cs` | Reads the `/prep` JSON body with a byte cap. |
 | `WebClientSessionDataDecoder` | `Services/WebClientSessionDataDecoder.cs` | Decodes the base64 JSON `?sessiondata=` token. |
 | `SessionKeyFactory` | `Services/SessionKeyFactory.cs` | Random public session key; SHA-256 handoff lookup key. |
@@ -151,7 +151,9 @@ for production; IIS or the host decides it.
    (`LogProductionCompatibilityWarnings`): an intentionally empty list, invalid
    entries that are ignored (named in the warning), or a list where every
    configured entry is unparseable, which fails closed and refuses every
-   handoff.
+   handoff. An entry containing `://` is only valid as an absolute http(s)
+   URL with a plausible host (`https://*.example.se`, non-http(s) schemes
+   and a bare `https://` are invalid).
 5. Optional forwarded-header processing for `X-Forwarded-For`,
    `X-Forwarded-Host` and `X-Forwarded-Proto`. It is disabled by default; when
    enabled, only `forwardedProxy.knownProxies` addresses are trusted, the
@@ -315,7 +317,9 @@ initiators (`allowedInitiatorCount`, from
 `WebClientHandoffGuard.GetInitiatorConfigurationStatus`), the invalid entry
 count (`invalidInitiatorCount`), whether the allowlist fails closed
 (`initiatorListFailsClosed`), and the guard rejection count. Entry texts are not
-included. It returns the literal dist path only when
+included. A list containing only `https://*.example.se`, for example, reports
+`allowedInitiatorCount=0` with `invalidInitiatorCount=1` and
+`initiatorListFailsClosed=true`. It returns the literal dist path only when
 `exposeOpenDocViewerDistPathInHealth` is true.
 
 ## 4. Data
@@ -432,7 +436,7 @@ Settings that change behaviour most:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty means every initiator is accepted. Invalid entries are ignored and logged; if every configured entry is unparseable the guard fails closed and refuses every handoff. |
+| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty means every initiator is accepted. An entry containing `://` is valid only as an absolute http(s) URL with a plausible host; the host-only fallback applies only to entries without `://`. Invalid entries are ignored and logged; if every configured entry is unparseable the guard fails closed and refuses every handoff. |
 | `maxPrepBodyBytes` | 50 MiB | `/prep` body cap for Kestrel, in-process IIS (`IISServerOptions`) and `FormOptions`; a larger body answers `413`. |
 | `trustClientFilePath` / `trustedSourceRoots` | `false` / `[]` | Turns direct file reads on and limits them to these roots. |
 | `useBundleUrlHandoff` | `true` | Redirect to `?bundleUrl=` instead of inline bootstrap. |
@@ -472,8 +476,12 @@ rests on four mechanisms:
    `?sessiondata=` and on `?bundleUrl=` requests. It accepts a request whose
    `Referer` matches an allowed URL (scheme, host, port and path prefix) or
    whose `Origin` matches an allowed origin without a path. An empty list
-   accepts everything. Entries that cannot be parsed are ignored and logged
-   once per distinct configuration; if entries are configured and none parses,
+   accepts everything. An entry containing `://` is parsed only as an absolute
+   URL: it must be an http(s) URI with a plausible host (no `*`, whitespace,
+   `/ \ @ ? #`, and a recognised host-name type), otherwise it is invalid and
+   the host-only fallback never applies to it. Entries that cannot be parsed
+   are ignored and logged once per distinct configuration; if entries are
+   configured and none parses,
    the guard fails closed and rejects every handoff
    (`GetInitiatorConfigurationStatus().FailsClosed`). Missing headers are
    rejected unless `allowMissingInitiatorHeaders` is true.
@@ -601,7 +609,7 @@ Known failure modes:
 
 | Symptom | Cause in code |
 | --- | --- |
-| `403` on `/prep` or the viewer | Initiator not in `allowedInitiatorUrls`, the configured list failed closed because no entry could be parsed (the startup warning names the invalid entries), or an extra `Referrer-Policy` from IIS or a proxy stripped the `Referer` on the redirect (comment in `RenderViewerAsync` and `web.config`). The rejection log names the refused initiator. |
+| `403` on `/prep` or the viewer | Initiator not in `allowedInitiatorUrls`, the configured list failed closed because no entry could be parsed — for example a list containing only `https://*.example.se`, which is invalid as an absolute URL — (the startup warning names the invalid entries), or an extra `Referrer-Policy` from IIS or a proxy stripped the `Referer` on the redirect (comment in `RenderViewerAsync` and `web.config`). The rejection log names the refused initiator. |
 | `403` on `/source` for a trusted file path | The file resolved under `trustedSourceRoots` but the OS denied the data read; fix the file ACL. (`404` means not found; the other `403` means `trustClientFilePath` is off.) |
 | `413` on `/prep` | Request body above `maxPrepBodyBytes`; Kestrel, in-process IIS (`IISServerOptions`) and the gateway's own reader enforce the same limit. |
 | `503` on `/source` for a direct file | The file resolved under `trustedSourceRoots` but opening it failed with an `IOException` other than not-found, for example another process holds it locked. A file that vanished answers `404`. |

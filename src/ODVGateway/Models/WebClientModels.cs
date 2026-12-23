@@ -12,11 +12,9 @@ public sealed class WebClientSessionData
 
     // An explicit JSON null deserializes through this setter, so normalize it
     // to an empty list: a null list means "no ids", never a crash downstream.
-    // The getter returns the backing field as-is; only the setter normalizes,
-    // so the consumers' defensive null fallbacks stay reachable and testable.
     public List<string> CaseIds
     {
-        get => _caseIds!;
+        get => _caseIds ?? [];
         set => _caseIds = value ?? [];
     }
 
@@ -34,7 +32,7 @@ public sealed class WebClientPrepRequest
     // See CaseIds: explicit JSON null means "no documents".
     public List<WebClientPortableDocument> PortableDocuments
     {
-        get => _portableDocuments!;
+        get => _portableDocuments ?? [];
         set => _portableDocuments = value ?? [];
     }
 
@@ -55,13 +53,13 @@ public sealed class WebClientPortableDocument
     // See CaseIds: explicit JSON null means "no metadata" / "no files".
     public List<WebClientMetadataField> MetaData
     {
-        get => _metaData!;
+        get => _metaData ?? [];
         set => _metaData = value ?? [];
     }
 
     public List<string> FileData
     {
-        get => _fileData!;
+        get => _fileData ?? [];
         set => _fileData = value ?? [];
     }
 

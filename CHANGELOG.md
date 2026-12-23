@@ -112,6 +112,12 @@ for its `0.1.x` release line.
   treating the list as empty and accepting every initiator. Invalid entries are ignored when at
   least one valid entry remains and are logged once per distinct configuration; startup logs a
   warning naming the invalid entries.
+- `webClientHandoff.allowedInitiatorUrls` entries containing `://` are parsed only as absolute
+  URLs: they must be http(s) URIs with a plausible host (no `*`, whitespace, `/ \ @ ? #`, and a
+  recognised host-name type), so `https://*.example.se`, non-http(s) schemes and a bare
+  `https://` are invalid instead of falling through to the host-only branch. A list of only such
+  entries fails closed (`allowedInitiatorCount=0`, `invalidInitiatorCount=1`), is logged, and
+  triggers the all-invalid startup warning.
 
 ## [0.1.46] - 2026-12-01
 

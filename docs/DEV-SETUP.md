@@ -80,8 +80,9 @@ ODVGateway/
   Service Unavailable` if the dist folder is missing — that is the
   expected status-code signal for a degraded instance.
   `webClientHandoff.allowedInitiatorCount` counts only valid configured
-  initiator entries; `invalidInitiatorCount` and
-  `initiatorListFailsClosed` show unparseable entries and an allowlist
+  initiator entries: an entry containing `://` counts only when it parses
+  as an absolute http(s) URL with a plausible host. `invalidInitiatorCount`
+  and `initiatorListFailsClosed` show unparseable entries and an allowlist
   that refuses every handoff. Entry texts are not reported.
 - `GET /` should render the OpenDocViewer viewer page (when the dev
   overlay enables session-less viewer fallback).
@@ -198,9 +199,11 @@ disabled unless a deployment deliberately accepts the behavior described above.
 
 `webClientHandoff.allowedInitiatorUrls` is also deployment-owned. An empty list
 accepts every initiator, so production must name the trusted handoff pages.
-Entries that cannot be parsed (for example `*.example.se`) are ignored and
-logged; if every configured entry is unparseable the handoff guard fails
-closed and refuses every handoff, and startup logs a warning naming the invalid
-entries. Keep the shipped `maxPrepBodyBytes` (50 MiB) aligned with the IIS
+An entry containing `://` is parsed only as an absolute URL and must be an
+http(s) URI with a plausible host, so `https://*.example.se`, non-http(s)
+schemes and a bare `https://` are invalid. Entries that cannot be parsed
+(for example `*.example.se`) are ignored and logged; if every configured
+entry is unparseable the handoff guard fails closed and refuses every
+handoff, and startup logs a warning naming the invalid entries. Keep the shipped `maxPrepBodyBytes` (50 MiB) aligned with the IIS
 `maxAllowedContentLength`; Kestrel, in-process `IISServerOptions` and
 `FormOptions` all follow it and an oversized `/prep` answers `413`.

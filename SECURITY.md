@@ -152,8 +152,13 @@ handoff and source-access configuration:
 - configure `webClientHandoff.allowedInitiatorUrls` so only trusted handoff
   pages can initialize sessions. An empty list still accepts every initiator;
   entries that cannot be parsed (for example `*.example.se` or `*`) are ignored
-  and logged, and if every configured entry is unparseable the guard fails
-  closed and refuses every handoff instead of accepting all initiators.
+  and logged. An entry containing `://` is parsed only as an absolute URL and
+  must be an http(s) URI with a plausible host (no `*`, whitespace,
+  `/ \ @ ? #`, and a recognised host-name type): `https://*.example.se`,
+  non-http(s) schemes and a bare scheme such as `https://` are invalid, and the
+  host-only fallback never applies to them. If every configured entry is
+  unparseable the guard fails closed and refuses every handoff instead of
+  accepting all initiators.
   Startup logs a warning naming the invalid entries and says every handoff will
   be refused when the list fails closed; `/health` reports the valid entry count
   (`webClientHandoff.allowedInitiatorCount`), `invalidInitiatorCount` and

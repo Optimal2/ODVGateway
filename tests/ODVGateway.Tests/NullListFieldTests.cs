@@ -77,7 +77,7 @@ public sealed class NullListFieldTests
     }
 
     [Fact]
-    public void SessionKeyFactory_NullCaseIds_DoesNotThrow()
+    public void SessionKeyFactory_NullCaseIdsBackingField_NormalizedToEmptyByGetter()
     {
         var sessionData = new WebClientSessionData
         {
@@ -87,9 +87,11 @@ public sealed class NullListFieldTests
         };
         SetBackingFieldToNull(sessionData, "_caseIds");
 
-        // The bypass must really expose null to the consumer; if this fails,
-        // the test no longer reaches SessionKeyFactory's null handling.
-        Assert.Null(sessionData.CaseIds);
+        // The model getter normalizes a null backing field to an empty list,
+        // so the consumer never sees null; its own null fallback stays in
+        // place only as defence in depth.
+        Assert.NotNull(sessionData.CaseIds);
+        Assert.Empty(sessionData.CaseIds);
 
         var key = SessionKeyFactory.CreateHandoffLookupKey(sessionData);
 
@@ -97,7 +99,7 @@ public sealed class NullListFieldTests
     }
 
     [Fact]
-    public void SessionKeyFactory_NullPortableDocuments_DoesNotThrow()
+    public void SessionKeyFactory_NullPortableDocumentsBackingField_NormalizedToEmptyByGetter()
     {
         var prep = new WebClientPrepRequest
         {
@@ -106,7 +108,8 @@ public sealed class NullListFieldTests
             AspxAuth = "auth"
         };
         SetBackingFieldToNull(prep, "_portableDocuments");
-        Assert.Null(prep.PortableDocuments);
+        Assert.NotNull(prep.PortableDocuments);
+        Assert.Empty(prep.PortableDocuments);
 
         var key = SessionKeyFactory.CreateHandoffLookupKey(prep);
 
@@ -114,13 +117,14 @@ public sealed class NullListFieldTests
     }
 
     [Fact]
-    public void SessionStore_NullFileData_StoresEmptySources()
+    public void SessionStore_NullFileDataBackingField_NormalizedToEmptyByGetter()
     {
         using var factory = new NullListFieldGatewayFactory(distPath: null);
         var store = factory.Services.GetRequiredService<GatewaySessionStore>();
         var document = new WebClientPortableDocument { DocumentId = "d1" };
         SetBackingFieldToNull(document, "_fileData");
-        Assert.Null(document.FileData);
+        Assert.NotNull(document.FileData);
+        Assert.Empty(document.FileData);
         var prep = new WebClientPrepRequest
         {
             UserId = "u1",
