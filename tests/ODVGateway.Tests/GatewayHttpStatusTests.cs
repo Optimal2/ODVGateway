@@ -323,6 +323,54 @@ public sealed class GatewayHttpStatusTests
         }
     }
 
+    [Fact]
+    public async Task Source_WhenDirectFileIsLocked_Returns503()
+    {
+        // OpenRead fails with a sharing violation (IOException), not
+        // UnauthorizedAccessException, when another handle holds the file without
+        // read sharing. The endpoint must answer a clear error, not a generic 500.
+        if (!OperatingSystem.IsWindows())
+        {
+            TestContext.Current.SendDiagnosticMessage("Skipped: the FileShare.None lock probe is Windows-only.");
+            return;
+        }
+
+        var root = NewTempDirectoryPath();
+        Directory.CreateDirectory(root);
+        var filePath = Path.Join(root, "locked.pdf");
+        File.WriteAllBytes(filePath, [1, 2, 3]);
+        try
+        {
+            using (var lockStream = new FileStream(
+                filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                using var factory = new GatewayFactory(
+                    distPath: null, trustClientFilePath: true, trustedSourceRoot: root);
+                var session = factory.Services.GetRequiredService<GatewaySessionStore>().Store(new WebClientPrepRequest
+                {
+                    UserId = "u1",
+                    SessionId = "s1",
+                    PortableDocuments = [new WebClientPortableDocument
+                    {
+                        DocumentId = "d1",
+                        FileData = ["f1|pdf|" + filePath]
+                    }]
+                }).Session!;
+                using var client = factory.CreateClient();
+
+                using var response = await client.GetAsync(
+                    $"/source/{Uri.EscapeDataString(session.SessionKey)}/0",
+                    TestContext.Current.CancellationToken);
+
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            }
+        }
+        finally
+        {
+            DeleteTempDirectory(root);
+        }
+    }
+
     // The ACL probe below is Windows-only; the caller returns early on other
     // platforms before touching it.
 #pragma warning disable CA1416

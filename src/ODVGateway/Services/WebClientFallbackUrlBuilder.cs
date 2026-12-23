@@ -52,7 +52,7 @@ public sealed class WebClientFallbackUrlBuilder
             (absolute.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
              absolute.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
         {
-            return IsAllowedWebClientFallbackUrl(request, absolute, options)
+            return IsAllowedFallbackUrl(request, absolute, options)
                 ? new WebClientFallbackUrlResult(absolute.ToString(), WebClientFallbackUrlKind.Template)
                 : WebClientFallbackUrlResult.None;
         }
@@ -86,7 +86,7 @@ public sealed class WebClientFallbackUrlBuilder
         {
             var schemeRelative = $"{request.Scheme}:{raw}";
             return Uri.TryCreate(schemeRelative, UriKind.Absolute, out var schemeRelativeUri) &&
-                IsAllowedWebClientFallbackUrl(request, schemeRelativeUri, options)
+                IsAllowedFallbackUrl(request, schemeRelativeUri, options)
                 ? schemeRelativeUri.ToString()
                 : null;
         }
@@ -96,7 +96,7 @@ public sealed class WebClientFallbackUrlBuilder
             if (absolute.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
                 absolute.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             {
-                return IsAllowedWebClientFallbackUrl(request, absolute, options)
+                return IsAllowedFallbackUrl(request, absolute, options)
                     ? absolute.ToString()
                     : null;
             }
@@ -114,7 +114,13 @@ public sealed class WebClientFallbackUrlBuilder
         return $"{request.Scheme}://{request.Host}/{raw.TrimStart('/')}";
     }
 
-    private static bool IsAllowedWebClientFallbackUrl(
+    /// <summary>
+    /// The single host rule for WebClient fallback URLs. The gateway proxy calls
+    /// it for the initial URL and for every redirect hop, and the builder calls
+    /// it when it builds a URL, so both paths enforce the same allowedHosts and
+    /// requireSameHost rules.
+    /// </summary>
+    public static bool IsAllowedFallbackUrl(
         HttpRequest request,
         Uri absolute,
         WebClientSourceFallbackOptions options)

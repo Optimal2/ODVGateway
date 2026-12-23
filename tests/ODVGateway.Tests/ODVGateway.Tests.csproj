@@ -30,6 +30,12 @@
     <Content Include="..\..\src\ODVGateway\Packaging\appsettings.json" Link="packaging.appsettings.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <!-- The checked-in IIS template is paired with appsettings.json maxPrepBodyBytes
+         by PrepBodyLimitTests; link it under the test output so the test reads the
+         real template instead of a repo-relative path. -->
+    <Content Include="..\..\src\ODVGateway\web.config" Link="web.config">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
 </Project>

@@ -46,6 +46,8 @@ const string DefaultContentSecurityPolicy =
     "base-uri 'self'; " +
     "form-action 'self'";
 
+const string CorrelationIdItemKey = "ODVGateway.CorrelationId";
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Logging.ClearProviders();
@@ -63,6 +65,15 @@ builder.WebHost.ConfigureKestrel(options =>
     options.Limits.MaxRequestBodySize = GetMaxPrepBodyBytes(startupOptions);
 });
 
+// web.config hosts the app in-process in IIS, where Kestrel's limit is not the
+// active one. IISServerOptions.MaxRequestBodySize defaults to 30,000,000 bytes,
+// so without this the /prep cap would silently drop under IIS despite
+// maxPrepBodyBytes and web.config maxAllowedContentLength allowing 50 MiB.
+builder.Services.Configure<IISServerOptions>(options =>
+{
+    options.MaxRequestBodySize = GetMaxPrepBodyBytes(startupOptions);
+});
+
 builder.Services.Configure<ODVGatewayOptions>(
     builder.Configuration.GetSection(ODVGatewayOptions.SectionName));
 builder.Services.PostConfigure<ODVGatewayOptions>(options => options.RemoveDuplicateListEntries());
@@ -75,7 +86,16 @@ builder.Services.AddSingleton<OpenDocViewerBundleFactory>();
 builder.Services.AddSingleton<OpenDocViewerIndexRenderer>();
 builder.Services.AddSingleton<WebClientSourceProxyLimiter>();
 builder.Services.AddSingleton<WebClientFallbackUrlBuilder>();
-builder.Services.AddHttpClient("ODVGateway.RemoteInline");
+// The gateway sets the session Cookie header manually per request. Cookies
+// from the upstream must never be stored in a shared CookieContainer, and
+// redirects are followed manually so every hop passes the host rule before
+// the Cookie header is attached.
+builder.Services.AddHttpClient(GatewayHttpClientNames.RemoteInline)
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        UseCookies = false,
+        AllowAutoRedirect = false
+    });
 
 builder.Services.Configure<FormOptions>(options =>
 {
@@ -117,6 +137,7 @@ app.Use(async (context, next) =>
         correlationId = Guid.NewGuid().ToString("N");
     }
 
+    context.Items[CorrelationIdItemKey] = correlationId;
     context.Response.Headers["X-Correlation-ID"] = correlationId;
 
     using (correlationLoggerFactory
@@ -131,6 +152,18 @@ app.UseExceptionHandler(errorApp =>
 {
     errorApp.Run(async context =>
     {
+        // The exception handler clears response headers before running this
+        // branch, so restore the correlation id and the security headers that
+        // the normal pipeline stamps.
+        if (context.Items.TryGetValue(CorrelationIdItemKey, out var correlationIdValue) &&
+            correlationIdValue is string correlationId)
+        {
+            context.Response.Headers["X-Correlation-ID"] = correlationId;
+        }
+
+        ApplySecurityHeaders(
+            context.Response,
+            startupOptions.ContentSecurityPolicy ?? DefaultContentSecurityPolicy);
         context.Response.StatusCode = StatusCodes.Status500InternalServerError;
         context.Response.ContentType = "text/plain";
         await context.Response.WriteAsync("An unexpected error occurred.");
@@ -142,13 +175,9 @@ app.UseResponseCompression();
 
 app.Use(async (context, next) =>
 {
-    var headers = context.Response.Headers;
-    headers["X-Frame-Options"] = "SAMEORIGIN";
-    headers["X-Content-Type-Options"] = "nosniff";
-    headers["Referrer-Policy"] = "no-referrer";
-    headers["X-Robots-Tag"] = "noindex";
-    headers["Content-Security-Policy"] =
-        startupOptions.ContentSecurityPolicy ?? DefaultContentSecurityPolicy;
+    ApplySecurityHeaders(
+        context.Response,
+        startupOptions.ContentSecurityPolicy ?? DefaultContentSecurityPolicy);
     await next(context);
 });
 
@@ -261,13 +290,23 @@ app.MapPost("/prep", async (
         return RejectInvalidHandoff(logger, "prep", handoffResult);
     }
 
+    var maxPrepBodyBytes = GetMaxPrepBodyBytes(options.CurrentValue);
+    if (request.ContentLength is long contentLength && contentLength > maxPrepBodyBytes)
+    {
+        return RejectOversizedPrepPayload(logger, ex: null, contentLength, maxPrepBodyBytes);
+    }
+
     WebClientPrepRequest prep;
     try
     {
         prep = await WebClientPrepReader.ReadAsync(
             request,
-            GetMaxPrepBodyBytes(options.CurrentValue),
+            maxPrepBodyBytes,
             cancellationToken);
+    }
+    catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+    {
+        return RejectOversizedPrepPayload(logger, ex, contentLength: null, maxPrepBodyBytes);
     }
     catch (InvalidDataException ex)
     {
@@ -382,6 +421,34 @@ app.MapMethods("/source/{sessionKey}/{fileIndex:int}", ["GET", "HEAD"], async (
                 fileIndex,
                 !string.IsNullOrWhiteSpace(source.FilePath));
             return Results.StatusCode(StatusCodes.Status403Forbidden);
+        }
+        catch (IOException ex)
+        {
+            // A sharing violation (locked file) or a file removed between the
+            // resolver's metadata check and OpenRead arrives as IOException.
+            logger.LogWarning(
+                ex,
+                "Direct source file could not be read. Index={FileIndex}, HasClientFilePath={HasClientFilePath}",
+                fileIndex,
+                !string.IsNullOrWhiteSpace(source.FilePath));
+            if (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return Results.NotFound(new
+                {
+                    error = "Prepared source file was not found.",
+                    fileIndex,
+                    displayName = source.DisplayName
+                });
+            }
+
+            return Results.Json(
+                new
+                {
+                    error = "Prepared source file could not be read.",
+                    fileIndex,
+                    displayName = source.DisplayName
+                },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
 
@@ -591,6 +658,42 @@ static IResult RejectInvalidPrepPayload(ILogger logger, Exception ex)
 {
     logger.LogWarning(ex, "Rejected invalid WebClient prep payload.");
     return Results.BadRequest(new { error = "Invalid WebClient prep payload." });
+}
+
+static IResult RejectOversizedPrepPayload(
+    ILogger logger,
+    Exception? ex,
+    long? contentLength,
+    long maxBytes)
+{
+    if (ex is not null)
+    {
+        logger.LogWarning(
+            ex,
+            "Rejected /prep payload that exceeded the server body limit. MaxBytes={MaxBytes}",
+            maxBytes);
+    }
+    else
+    {
+        logger.LogWarning(
+            "Rejected /prep payload larger than the configured limit. ContentLength={ContentLength}, MaxBytes={MaxBytes}",
+            contentLength,
+            maxBytes);
+    }
+
+    return Results.Json(
+        new { error = "WebClient prep payload is larger than the configured limit." },
+        statusCode: StatusCodes.Status413PayloadTooLarge);
+}
+
+static void ApplySecurityHeaders(HttpResponse response, string contentSecurityPolicy)
+{
+    var headers = response.Headers;
+    headers["X-Frame-Options"] = "SAMEORIGIN";
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["Referrer-Policy"] = "no-referrer";
+    headers["X-Robots-Tag"] = "noindex";
+    headers["Content-Security-Policy"] = contentSecurityPolicy;
 }
 
 static IResult RejectInvalidSessionData(ILogger logger, Exception ex, string? themeMode)
@@ -812,6 +915,7 @@ static async Task<SourcePackPayload> ReadGatewaySourceBytesAsync(
 
     using var sourceProxyLease = await sourceProxyLimiter.WaitAsync(cancellationToken);
     return await FetchWebClientSourceBytesAsync(
+        request,
         session,
         source,
         proxyUrl,
@@ -843,6 +947,7 @@ static SourcePackPayload BuildFailedSourcePackPayload(
 }
 
 static async Task<SourcePackPayload> FetchWebClientSourceBytesAsync(
+    HttpRequest incomingRequest,
     GatewaySession session,
     GatewaySourceFile source,
     string sourceUrl,
@@ -855,7 +960,24 @@ static async Task<SourcePackPayload> FetchWebClientSourceBytesAsync(
     var remoteOptions = options.RemoteInlineSources;
     var maxFrameBytes = GetMaxSourcePackFrameBytes(options);
     var maxAttempts = Math.Max(1, remoteOptions.RetryCount + 1);
-    var client = httpClientFactory.CreateClient("ODVGateway.RemoteInline");
+    var client = httpClientFactory.CreateClient(GatewayHttpClientNames.RemoteInline);
+    var sourceUri = TryParseAbsoluteHttpUri(sourceUrl, out var parsedSourceUri)
+        ? parsedSourceUri
+        : null;
+    if (sourceUri is null)
+    {
+        return new SourcePackPayload(
+            Ok: false,
+            Bytes: [],
+            ContentType: contentTypes.GetContentType(source.Extension),
+            Error: "WebClient source URL was not an absolute HTTP URL.");
+    }
+
+    var cookieHeader = BuildWebClientCookieHeader(
+        session.Prep.AspxAuth,
+        remoteOptions.AspxAuthCookieNames,
+        session.Prep.SessionId,
+        remoteOptions.SessionCookieNames);
 
     for (var attempt = 1; attempt <= maxAttempts; attempt += 1)
     {
@@ -864,21 +986,29 @@ static async Task<SourcePackPayload> FetchWebClientSourceBytesAsync(
 
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, sourceUrl);
-            request.Headers.TryAddWithoutValidation("Cache-Control", "no-store");
-            request.Headers.TryAddWithoutValidation("Accept", "*/*");
-
-            var cookieHeader = BuildWebClientCookieHeader(
-                session.Prep.AspxAuth,
-                remoteOptions.AspxAuthCookieNames,
-                session.Prep.SessionId,
-                remoteOptions.SessionCookieNames);
-            if (!string.IsNullOrWhiteSpace(cookieHeader))
+            var fetch = await SendRemoteSourceFetchAsync(
+                client,
+                incomingRequest,
+                sourceUri,
+                cookieHeader,
+                options,
+                timeout.Token);
+            if (fetch.Error is not null)
             {
-                request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+                logger.LogWarning(
+                    "WebClient source pack fetch refused. Index={FileIndex}, Attempt={Attempt}, Source={SourceEndpoint}, Reason={Reason}",
+                    source.Index,
+                    attempt,
+                    GatewayLogNames.ConfiguredWebClientSource,
+                    fetch.Error);
+                return new SourcePackPayload(
+                    Ok: false,
+                    Bytes: [],
+                    ContentType: contentTypes.GetContentType(source.Extension),
+                    Error: fetch.Error);
             }
 
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            using var response = fetch.Response!;
             if (!response.IsSuccessStatusCode)
             {
                 var statusCode = (int)response.StatusCode;
@@ -1131,8 +1261,23 @@ static async Task<IResult> ProxyWebClientSourceAsync(
 {
     var remoteOptions = options.RemoteInlineSources;
     var maxAttempts = Math.Max(1, remoteOptions.RetryCount + 1);
-    var client = httpClientFactory.CreateClient("ODVGateway.RemoteInline");
+    var client = httpClientFactory.CreateClient(GatewayHttpClientNames.RemoteInline);
     var maxProxyBytes = GetMaxSourceProxyBytes(options);
+    if (!TryParseAbsoluteHttpUri(sourceUrl, out var sourceUri))
+    {
+        return Results.Json(new
+        {
+            error = "WebClient source URL was not an absolute HTTP URL.",
+            fileIndex = source.Index,
+            displayName = source.DisplayName
+        }, statusCode: StatusCodes.Status502BadGateway);
+    }
+
+    var cookieHeader = BuildWebClientCookieHeader(
+        session.Prep.AspxAuth,
+        remoteOptions.AspxAuthCookieNames,
+        session.Prep.SessionId,
+        remoteOptions.SessionCookieNames);
 
     for (var attempt = 1; attempt <= maxAttempts; attempt += 1)
     {
@@ -1141,21 +1286,30 @@ static async Task<IResult> ProxyWebClientSourceAsync(
 
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, sourceUrl);
-            request.Headers.TryAddWithoutValidation("Cache-Control", "no-store");
-            request.Headers.TryAddWithoutValidation("Accept", "*/*");
-
-            var cookieHeader = BuildWebClientCookieHeader(
-                session.Prep.AspxAuth,
-                remoteOptions.AspxAuthCookieNames,
-                session.Prep.SessionId,
-                remoteOptions.SessionCookieNames);
-            if (!string.IsNullOrWhiteSpace(cookieHeader))
+            var fetch = await SendRemoteSourceFetchAsync(
+                client,
+                httpContext.Request,
+                sourceUri,
+                cookieHeader,
+                options,
+                timeout.Token);
+            if (fetch.Error is not null)
             {
-                request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+                logger.LogWarning(
+                    "WebClient source proxy redirect was refused. Index={FileIndex}, Attempt={Attempt}, Source={SourceEndpoint}, Reason={Reason}",
+                    source.Index,
+                    attempt,
+                    GatewayLogNames.ConfiguredWebClientSource,
+                    fetch.Error);
+                return Results.Json(new
+                {
+                    error = fetch.Error,
+                    fileIndex = source.Index,
+                    displayName = source.DisplayName
+                }, statusCode: StatusCodes.Status502BadGateway);
             }
 
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            using var response = fetch.Response!;
             if (!response.IsSuccessStatusCode)
             {
                 var statusCode = (int)response.StatusCode;
@@ -1251,6 +1405,13 @@ static async Task<IResult> ProxyWebClientSourceAsync(
 
             return Results.Empty;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The downstream client closed the connection. This is not an upstream
+            // proxy failure and must not be logged as one.
+            httpContext.Abort();
+            return Results.Empty;
+        }
         catch (Exception ex) when (httpContext.Response.HasStarted &&
             ex is OperationCanceledException or HttpRequestException or IOException or SourcePackPayloadTooLargeException or InvalidOperationException)
         {
@@ -1309,6 +1470,108 @@ static async Task<IResult> ProxyWebClientSourceAsync(
         fileIndex = source.Index,
         displayName = source.DisplayName
     });
+}
+
+static async Task<RemoteSourceFetchResult> SendRemoteSourceFetchAsync(
+    HttpClient client,
+    HttpRequest incomingRequest,
+    Uri sourceUri,
+    string? cookieHeader,
+    ODVGatewayOptions options,
+    CancellationToken cancellationToken)
+{
+    const int maxRedirects = 5;
+
+    // The builder already applied this rule to the first URL; repeat it here so
+    // every hop, including an unusual direct call, meets the same host rule
+    // before the per-session Cookie header is attached.
+    if (!WebClientFallbackUrlBuilder.IsAllowedFallbackUrl(
+        incomingRequest,
+        sourceUri,
+        options.WebClientSourceFallback))
+    {
+        return new RemoteSourceFetchResult(
+            null,
+            "WebClient source URL is not allowed by the gateway host rules.");
+    }
+
+    var currentUri = sourceUri;
+    for (var redirectCount = 0; ; redirectCount += 1)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+        request.Headers.TryAddWithoutValidation("Cache-Control", "no-store");
+        request.Headers.TryAddWithoutValidation("Accept", "*/*");
+        if (!string.IsNullOrWhiteSpace(cookieHeader))
+        {
+            request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+        }
+
+        var response = await client.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
+        if (!IsRemoteSourceRedirectStatusCode((int)response.StatusCode))
+        {
+            return new RemoteSourceFetchResult(response, null);
+        }
+
+        var location = response.Headers.Location;
+        if (location is null)
+        {
+            return new RemoteSourceFetchResult(response, null);
+        }
+
+        if (redirectCount >= maxRedirects)
+        {
+            response.Dispose();
+            return new RemoteSourceFetchResult(null, "WebClient returned too many redirects.");
+        }
+
+        Uri? nextUri = location.IsAbsoluteUri ? location : null;
+        if (nextUri is null && !Uri.TryCreate(currentUri, location, out nextUri))
+        {
+            response.Dispose();
+            return new RemoteSourceFetchResult(null, "WebClient returned an invalid redirect location.");
+        }
+
+        if (nextUri is null ||
+            !WebClientFallbackUrlBuilder.IsAllowedFallbackUrl(
+                incomingRequest,
+                nextUri,
+                options.WebClientSourceFallback))
+        {
+            response.Dispose();
+            return new RemoteSourceFetchResult(
+                null,
+                "WebClient redirected to a URL that is not allowed by the gateway host rules.");
+        }
+
+        response.Dispose();
+        currentUri = nextUri;
+    }
+}
+
+static bool IsRemoteSourceRedirectStatusCode(int statusCode)
+{
+    return statusCode is StatusCodes.Status301MovedPermanently
+        or StatusCodes.Status302Found
+        or StatusCodes.Status303SeeOther
+        or StatusCodes.Status307TemporaryRedirect
+        or StatusCodes.Status308PermanentRedirect;
+}
+
+static bool TryParseAbsoluteHttpUri(string? value, [NotNullWhen(true)] out Uri? uri)
+{
+    if (Uri.TryCreate(value, UriKind.Absolute, out var parsed) &&
+        (parsed.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+         parsed.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+    {
+        uri = parsed;
+        return true;
+    }
+
+    uri = null;
+    return false;
 }
 
 static async Task CopyBoundedStreamAsync(
@@ -1518,10 +1781,19 @@ static void LogProductionCompatibilityWarnings(ILogger logger, ODVGatewayOptions
     }
 }
 
+internal static class GatewayHttpClientNames
+{
+    public const string RemoteInline = "ODVGateway.RemoteInline";
+}
+
 internal static class GatewayLogNames
 {
     public const string ConfiguredWebClientSource = "configured-webclient-source";
 }
+
+internal sealed record RemoteSourceFetchResult(
+    HttpResponseMessage? Response,
+    string? Error);
 
 internal sealed class SourcePackPayloadTooLargeException : InvalidOperationException
 {

@@ -88,6 +88,7 @@ public sealed class SourcePackRegressionTests
         response.Content.Headers.ContentLength = null;
         var arguments = new Dictionary<Type, object?>
         {
+            [typeof(HttpRequest)] = CreateRequest("webclient.example"),
             [typeof(GatewaySession)] = session,
             [typeof(GatewaySourceFile)] = source,
             [typeof(string)] = "https://webclient.example/source",
@@ -105,6 +106,13 @@ public sealed class SourcePackRegressionTests
         Assert.Contains(logger.Messages, message =>
             message.Contains("Attempt=1", StringComparison.Ordinal) &&
             message.Contains("Source=configured-webclient-source", StringComparison.Ordinal));
+    }
+
+    private static HttpRequest CreateRequest(string host)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Host = new HostString(host);
+        return context.Request;
     }
 
     private static GatewaySourceFile CreateSource(string filePath)
