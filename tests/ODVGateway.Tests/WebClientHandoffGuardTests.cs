@@ -224,6 +224,10 @@ public sealed class WebClientHandoffGuardTests
     [InlineData("https:/x.se")]
     [InlineData("HTTPS:/X.SE")]
     [InlineData("http:/x.se")]
+    [InlineData("ftp:/x.se")]
+    [InlineData("FILE:/x.se")]
+    [InlineData("mailto:/x.se")]
+    [InlineData("foo:/x.se")]
     public void Validate_SingleSlashSchemeEntry_IsInvalidAndFailsClosed(string invalidEntry)
     {
         var logger = new ListLogger<WebClientHandoffGuard>();
@@ -413,6 +417,22 @@ public sealed class WebClientHandoffGuardTests
         var status = guard.GetInitiatorConfigurationStatus();
 
         Assert.Equal(3, status.ValidCount);
+        Assert.Empty(status.InvalidEntries);
+        Assert.False(status.FailsClosed);
+    }
+
+    [Fact]
+    public void GetInitiatorConfigurationStatus_HostPortWithPathEntry_IsValid()
+    {
+        var guard = CreateGuard(
+            allowedInitiatorUrls:
+            [
+                "host:8080/path"
+            ]);
+
+        var status = guard.GetInitiatorConfigurationStatus();
+
+        Assert.Equal(1, status.ValidCount);
         Assert.Empty(status.InvalidEntries);
         Assert.False(status.FailsClosed);
     }

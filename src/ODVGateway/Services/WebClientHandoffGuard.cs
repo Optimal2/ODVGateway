@@ -44,8 +44,11 @@ public sealed class WebClientHandoffGuard
     /// real request. An entry that contains a scheme separator (<c>://</c>)
     /// must parse as an absolute http(s) URI with a plausible host; otherwise
     /// it is invalid and the host-only fallback is never applied to it. The
-    /// same holds for an entry that names the <c>http</c>/<c>https</c> scheme
-    /// with a single slash or none (for example <c>https:/x.se</c>).
+    /// same holds for an entry that names a URI scheme (RFC 3986: a letter
+    /// followed by letters, digits, <c>+</c>, <c>-</c> or <c>.</c>) with a
+    /// single slash or none (for example <c>https:/x.se</c> or
+    /// <c>ftp:/x.se</c>), unless the character after the <c>:</c> is a digit
+    /// (a <c>host:port</c> entry such as <c>host:8080</c>).
     /// </remarks>
     public InitiatorConfigurationStatus GetInitiatorConfigurationStatus()
     {
@@ -237,14 +240,15 @@ public sealed class WebClientHandoffGuard
         }
 
         // A scheme-prefixed entry with a single slash or none (for example
-        // "https:/x.se") names the http/https scheme but is not an absolute
-        // URL. It must not fall through to the host-only branch, where
-        // "https://https:/x.se" parses with host "https" and silently counts
-        // as valid. Host:port entries such as "host:8080" name no http/https
-        // scheme token, so they keep the host-only fallback (a literal host
-        // named "http"/"https" with a port is rejected instead: that spelling
-        // is indistinguishable from a mistyped absolute URL).
-        if (IsHttpSchemePrefixedEntry(trimmed))
+        // "https:/x.se" or "ftp:/x.se") names a URI scheme but is not an
+        // absolute URL. It must not fall through to the host-only branch,
+        // where "https://https:/x.se" parses with host "https" and silently
+        // counts as valid. Host:port entries such as "host:8080" name no
+        // scheme (the character after the ":" is a port digit), so they keep
+        // the host-only fallback (a literal host named "http"/"https" with a
+        // port is rejected instead: that spelling is indistinguishable from a
+        // mistyped absolute URL).
+        if (IsSchemePrefixedEntry(trimmed))
         {
             return null;
         }
@@ -256,17 +260,36 @@ public sealed class WebClientHandoffGuard
             : null;
     }
 
-    private static bool IsHttpSchemePrefixedEntry(string trimmed)
+    private static bool IsSchemePrefixedEntry(string trimmed)
     {
         var colon = trimmed.IndexOf(':');
-        if (colon <= 0)
+        if (colon <= 0 || !IsUriSchemeSyntax(trimmed.AsSpan(0, colon)))
         {
             return false;
         }
 
-        var schemeToken = trimmed[..colon];
-        return schemeToken.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
-            schemeToken.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        // A "host:port" entry names no scheme: the character after the ":"
+        // is a port digit, so it keeps the host-only fallback.
+        return colon + 1 >= trimmed.Length || !char.IsAsciiDigit(trimmed[colon + 1]);
+    }
+
+    private static bool IsUriSchemeSyntax(ReadOnlySpan<char> token)
+    {
+        // RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+        if (!char.IsAsciiLetter(token[0]))
+        {
+            return false;
+        }
+
+        foreach (var character in token[1..])
+        {
+            if (!char.IsAsciiLetterOrDigit(character) && character != '+' && character != '-' && character != '.')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool IsPlausibleHost(string host)
@@ -391,8 +414,9 @@ public sealed class WebClientHandoffGuard
 /// way <see cref="WebClientHandoffGuard.Validate"/> resolves them for a real
 /// http(s) request. An entry containing <c>://</c> must parse as an absolute
 /// http(s) URI and never falls back to host-only resolution, as must an entry
-/// that names the <c>http</c>/<c>https</c> scheme with a single slash or none
-/// (for example <c>https:/x.se</c>).
+/// that names a URI scheme with a single slash or none (for example
+/// <c>https:/x.se</c> or <c>ftp:/x.se</c>); a <c>host:port</c> entry such as
+/// <c>host:8080</c> is not scheme-prefixed and keeps the host-only fallback.
 /// </param>
 /// <param name="InvalidEntries">
 /// Trimmed configured entry texts that cannot be parsed, in configuration order

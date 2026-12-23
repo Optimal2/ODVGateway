@@ -156,11 +156,12 @@ handoff and source-access configuration:
   must be an http(s) URI with a plausible host (no `*`, whitespace,
   `/ \ @ ? #`, and a recognised host-name type): `https://*.example.se`,
   non-http(s) schemes and a bare scheme such as `https://` are invalid, and the
-  host-only fallback never applies to them. Entries naming the `http`/`https`
-  scheme with a single slash or none (for example `https:/x.se`) are likewise
-  invalid; the host-only fallback applies only to entries without an
-  `http`/`https` scheme token, so `host:port` entries such as `host:8080`
-  stay valid. If every configured entry is
+  host-only fallback never applies to them. Entries naming a URI scheme
+  (a letter followed by letters, digits, `+`, `-` or `.`) with
+  a single slash or none (for example `https:/x.se` or `ftp:/x.se`) are
+  likewise invalid; the host-only fallback applies only to entries that name
+  no scheme, so `host:port` entries such as `host:8080` stay valid (the
+  character after the `:` is a port digit). If every configured entry is
   unparseable the guard fails closed and refuses every handoff instead of
   accepting all initiators.
   Startup logs a warning naming the invalid entries and says every handoff will
