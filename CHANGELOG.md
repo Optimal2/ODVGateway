@@ -67,12 +67,51 @@ for its `0.1.x` release line.
   - Pester suite `tests/scripts/standalone-installer-e2e/` exercises the extract
     path end-to-end against a synthetic MSI.
 
+### Changed
+
+- The `/prep` body cap now also applies under IIS in-process: `IISServerOptions.MaxRequestBodySize`
+  follows `maxPrepBodyBytes`, like Kestrel's request limit and `FormOptions`. A `/prep` body above
+  `maxPrepBodyBytes` answers `413` with a JSON error (both from `Content-Length` and from the host's
+  body-limit `BadHttpRequestException`) instead of a generic `500`.
+- `/health` reports `webClientHandoff.allowedInitiatorCount` as the number of valid configured
+  entries (blank entries ignored), and adds `invalidInitiatorCount` and `initiatorListFailsClosed`.
+  Entry texts are not reported. The startup warning now names invalid `allowedInitiatorUrls`
+  entries, says every handoff will be refused when the list fails closed, and keeps the
+  empty-list warning for an intentionally empty list.
+
 ### Fixed
 
 - `inlineSources.extensions`, `remoteInlineSources.extensions` and the remote cookie-name
   lists no longer repeat entries when a site file lists values the defaults already have.
   The configuration binder appends a configured array to the default array; duplicates are
   now removed after binding. Visible in `/health`; no request behaviour changes.
+- `GET /source` answers `503` with a JSON error when a direct file resolves but cannot be opened
+  (`IOException`, for example a file locked by another process), and `404` when the file vanished
+  between resolution and open, instead of a generic `500`.
+- A client disconnect during a proxied `/source` transfer cancels the upstream fetch and is no
+  longer logged as a proxy failure; the exception filter's `&&` / `or` precedence now requires a
+  started response.
+- The exception handler's `500` response keeps its `X-Correlation-ID` and the security headers
+  instead of losing them when the response headers are cleared.
+- Explicit JSON `null` in `caseIds`, `portableDocuments`, `fileData` and `metaData` is treated as
+  an empty list instead of failing with `500`: `/prep` accepts `portableDocuments: null` and
+  `fileData: null`, `?sessiondata=` accepts `caseIds: null`, and `metaData: null` no longer breaks
+  bundle creation.
+
+### Security
+
+- The outbound WebClient source client (`ODVGateway.RemoteInline`) uses a `SocketsHttpHandler`
+  with `UseCookies = false` and `AllowAutoRedirect = false`, so an upstream `Set-Cookie` can never
+  be stored in a cookie jar shared between sessions and users. Redirects (301/302/303/307/308) are
+  followed manually, at most 5 hops, and every hop is checked against
+  `webClientSourceFallback.requireSameHost` / `allowedHosts` before the per-session `Cookie` header
+  is attached. A refused, invalid or over-limit redirect answers `502` on `/source` and an
+  `ok:false` frame in a source pack.
+- `webClientHandoff.allowedInitiatorUrls` fails closed when entries are configured but none can be
+  parsed (for example `*.example.se` or `*`): the handoff guard rejects every handoff instead of
+  treating the list as empty and accepting every initiator. Invalid entries are ignored when at
+  least one valid entry remains and are logged once per distinct configuration; startup logs a
+  warning naming the invalid entries.
 
 ## [0.1.46] - 2026-12-01
 

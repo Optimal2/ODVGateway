@@ -79,6 +79,10 @@ ODVGateway/
   `openDocViewerDistAvailable: true`. The endpoint returns `503
   Service Unavailable` if the dist folder is missing — that is the
   expected status-code signal for a degraded instance.
+  `webClientHandoff.allowedInitiatorCount` counts only valid configured
+  initiator entries; `invalidInitiatorCount` and
+  `initiatorListFailsClosed` show unparseable entries and an allowlist
+  that refuses every handoff. Entry texts are not reported.
 - `GET /` should render the OpenDocViewer viewer page (when the dev
   overlay enables session-less viewer fallback).
 - No external database, no OMP auth, no customer infrastructure
@@ -191,3 +195,12 @@ absent in production:
 All four appear in `appsettings.json` (the production baseline) and are
 explicitly `false`, so production deployments are safe by default. Keep them
 disabled unless a deployment deliberately accepts the behavior described above.
+
+`webClientHandoff.allowedInitiatorUrls` is also deployment-owned. An empty list
+accepts every initiator, so production must name the trusted handoff pages.
+Entries that cannot be parsed (for example `*.example.se`) are ignored and
+logged; if every configured entry is unparseable the handoff guard fails
+closed and refuses every handoff, and startup logs a warning naming the invalid
+entries. Keep the shipped `maxPrepBodyBytes` (50 MiB) aligned with the IIS
+`maxAllowedContentLength`; Kestrel, in-process `IISServerOptions` and
+`FormOptions` all follow it and an oversized `/prep` answers `413`.

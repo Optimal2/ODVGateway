@@ -150,7 +150,14 @@ handoff and source-access configuration:
 - set the top-level ASP.NET Core `AllowedHosts` value to the gateway's public
   host names instead of leaving the development default (`localhost;127.0.0.1`)
 - configure `webClientHandoff.allowedInitiatorUrls` so only trusted handoff
-  pages can initialize sessions
+  pages can initialize sessions. An empty list still accepts every initiator;
+  entries that cannot be parsed (for example `*.example.se` or `*`) are ignored
+  and logged, and if every configured entry is unparseable the guard fails
+  closed and refuses every handoff instead of accepting all initiators.
+  Startup logs a warning naming the invalid entries and says every handoff will
+  be refused when the list fails closed; `/health` reports the valid entry count
+  (`webClientHandoff.allowedInitiatorCount`), `invalidInitiatorCount` and
+  `initiatorListFailsClosed` without exposing the entry texts
 - keep `webClientHandoff.allowMissingInitiatorHeaders` disabled unless another
   trusted boundary already protects the gateway
 - keep `trustClientFilePath` disabled unless the gateway runs inside the same
@@ -169,11 +176,24 @@ handoff and source-access configuration:
   connected trusted proxies; no networks are trusted implicitly
 - keep `exposeOpenDocViewerDistPathInHealth` disabled in production unless a
   trusted monitor explicitly needs the literal filesystem path
-- review startup warnings about an empty `webClientHandoff.allowedInitiatorUrls`
-  list or enabled `webClientHandoff.allowMissingInitiatorHeaders`; both are
-  intended for development or compatibility scenarios
+- review startup warnings about an empty or partly/all-invalid
+  `webClientHandoff.allowedInitiatorUrls` list or enabled
+  `webClientHandoff.allowMissingInitiatorHeaders`; the empty list and the
+  missing-header switch are intended for development or compatibility
+  scenarios, and an all-invalid list blocks every handoff
 - keep source proxy and source-pack byte limits aligned with the deployment's
   expected maximum source-file size
+- outbound WebClient fetches (`/source` proxy and source pack) use an HTTP
+  client with no cookie jar (`UseCookies = false`) and no automatic redirects.
+  Redirects are followed manually, at most 5 hops, and every hop is checked
+  against `webClientSourceFallback.requireSameHost` / `allowedHosts` before the
+  per-session `Cookie` header is attached; a cross-host redirect is refused
+  (`502` on `/source`, an `ok:false` frame in a source pack)
+- the `/prep` body limit under IIS in-process follows `maxPrepBodyBytes`
+  through `IISServerOptions.MaxRequestBodySize`, matching Kestrel and
+  `FormOptions`; bodies above the limit answer `413` instead of an internal
+  error. Keep the shipped `maxAllowedContentLength` in `web.config` aligned with
+  the same value
 - verify that baseline response headers (`X-Frame-Options`,
   `X-Content-Type-Options`, `X-Robots-Tag`, and `Content-Security-Policy`)
   are emitted by the host reverse proxy or by the gateway's Kestrel middleware

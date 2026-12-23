@@ -3,8 +3,8 @@
 This document describes ODVGateway as the code builds it today. Every statement
 names the file or folder that backs it. Statements that could not be checked in
 this repository are marked **unverified**. Re-checked against the source on
-2026-11-21 (application version `0.1.45` in `Directory.Build.props`, OMP
-artifact version `0.1.87` in `omp-components.json`).
+2026-12-23 (application version `0.1.46` in `Directory.Build.props`, OMP
+artifact version in `omp-components.json`).
 
 Read this document for the structure. Read [README.md](../README.md) for the
 quickstart and the full settings tables, [SECURITY.md](../SECURITY.md) for the
@@ -49,7 +49,7 @@ The repository holds one deployable project, one test project and tooling.
 
 | Path | Responsibility | Depends on |
 | --- | --- | --- |
-| `src/ODVGateway/` | The web application (`ODVGateway.csproj`, `net10.0`, `Microsoft.NET.Sdk.Web`). | ASP.NET Core 10, `NLog.Web.AspNetCore` 6.2.2 |
+| `src/ODVGateway/` | The web application (`ODVGateway.csproj`, `net10.0`, `Microsoft.NET.Sdk.Web`). | ASP.NET Core 10, `NLog.Web.AspNetCore` 6.3.0 |
 | `tests/ODVGateway.Tests/` | xUnit v3 unit tests and `WebApplicationFactory` HTTP tests. Never packaged. | `src/ODVGateway` |
 | `tests/scripts/` | Pester suites for the PowerShell tooling. | `scripts/omp/run-script-tests.ps1` |
 | `scripts/` | Local CI gate, smoke test, release helper, hook setup. | .NET SDK, PowerShell 7 |
@@ -66,7 +66,7 @@ registered as singletons in `Program.cs`.
 | Host and endpoints | `Program.cs` | Middleware pipeline, endpoint mapping, `/source` proxy, `/source-pack` writer, startup validation. |
 | Options | `Options/ODVGatewayOptions.cs` | The `ODVGateway` configuration section and its defaults. |
 | Models | `Models/WebClientModels.cs`, `Models/GatewaySession.cs`, `Models/OpenDocViewerBundleModels.cs` | WebClient input shapes, the stored session, the viewer bundle shape. |
-| `WebClientHandoffGuard` | `Services/WebClientHandoffGuard.cs` | Checks `Referer`/`Origin` against `webClientHandoff.allowedInitiatorUrls`. |
+| `WebClientHandoffGuard` | `Services/WebClientHandoffGuard.cs` | Checks `Referer`/`Origin` against `webClientHandoff.allowedInitiatorUrls`; classifies entries and fails closed when none parses. |
 | `WebClientPrepReader` | `Services/WebClientPrepReader.cs` | Reads the `/prep` JSON body with a byte cap. |
 | `WebClientSessionDataDecoder` | `Services/WebClientSessionDataDecoder.cs` | Decodes the base64 JSON `?sessiondata=` token. |
 | `SessionKeyFactory` | `Services/SessionKeyFactory.cs` | Random public session key; SHA-256 handoff lookup key. |
@@ -138,21 +138,28 @@ for production; IIS or the host decides it.
 `Program.cs` builds this pipeline, in order:
 
 1. NLog replaces the default logging providers (`builder.Host.UseNLog()`).
-2. Kestrel drops the `Server` header (`AddServerHeader = false`).
+2. Kestrel drops the `Server` header (`AddServerHeader = false`) and caps
+   request bodies at `maxPrepBodyBytes` (`Limits.MaxRequestBodySize`).
+   In-process IIS gets the same cap through `IISServerOptions.MaxRequestBodySize`,
+   and `FormOptions` follows it as well.
 3. Startup validation: when `trustClientFilePath` is true, an empty or relative
    `trustedSourceRoots` list throws and the process does not start
    (`ValidateTrustedSourceRootConfiguration`). Enabled forwarded-proxy support
    likewise requires a non-empty list of valid exact proxy IP addresses.
-4. Startup warnings for `useBundleUrlHandoff=false`, an empty
-   `allowedInitiatorUrls` list and `allowMissingInitiatorHeaders=true`
-   (`LogProductionCompatibilityWarnings`).
+4. Startup warnings for `useBundleUrlHandoff=false`,
+   `allowMissingInitiatorHeaders=true` and `webClientHandoff.allowedInitiatorUrls`
+   (`LogProductionCompatibilityWarnings`): an intentionally empty list, invalid
+   entries that are ignored (named in the warning), or a list where every
+   configured entry is unparseable, which fails closed and refuses every
+   handoff.
 5. Optional forwarded-header processing for `X-Forwarded-For`,
    `X-Forwarded-Host` and `X-Forwarded-Proto`. It is disabled by default; when
    enabled, only `forwardedProxy.knownProxies` addresses are trusted, the
    default known networks are cleared, and one hop is consumed.
 6. Correlation middleware: reuses a valid `X-Correlation-ID` (at most 128 HTTP
    token characters) or creates one, echoes it, and opens a logging scope.
-7. Exception handler returning a fixed `500` text, then status-code pages.
+7. Exception handler returning a fixed `500` text with the correlation id and
+   the security headers re-applied, then status-code pages.
 8. Response compression (including `application/json`, also over HTTPS).
 9. Security headers on every response: `X-Frame-Options: SAMEORIGIN`,
    `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
@@ -168,11 +175,11 @@ for production; IIS or the host decides it.
 | Endpoint | Handler in `Program.cs` | Result |
 | --- | --- | --- |
 | `GET /health` | `MapGet("/health")` | JSON snapshot; `200` with `status: "ok"`, `503` with `status: "degraded"` when no dist folder resolves. |
-| `POST /prep` | `MapPost("/prep")` | `200` with `sessionKey`, counts and `expiresUtc`; `400` bad payload; `403` guard rejection; `429` store full. |
+| `POST /prep` | `MapPost("/prep")` | `200` with `sessionKey`, counts and `expiresUtc`; `400` bad payload; `403` guard rejection; `413` body above `maxPrepBodyBytes`; `429` store full. |
 | `GET /`, `GET /index.html` | `RenderViewerAsync` | Viewer HTML, a `302` to `?bundleUrl=`, or a status page (`400`, `403`, `404`, `503`; `Vary: Cookie`, `Cache-Control: no-store`). |
 | `GET /bundle/{sessionKey}` | `MapGet("/bundle/{sessionKey}")` | Bundle JSON with `X-ODVGateway-*` diagnostics headers; `404` when unknown or expired. |
-| `GET`/`HEAD /source/{sessionKey}/{fileIndex:int}` | `MapMethods("/source/...")` | One file: direct with range support, or an upstream proxy; `403`, `404`, `502`, or a forwarded upstream failure status. |
-| `GET /source-pack/{sessionKey}` | `MapGet("/source-pack/{sessionKey}")` | All files of the session in one `odvsp1` stream. |
+| `GET`/`HEAD /source/{sessionKey}/{fileIndex:int}` | `MapMethods("/source/...")` | One file: direct with range support, or an upstream proxy; `403`, `404` (also a direct file that vanished), `502` (upstream failure, oversized proxy response, or refused/invalid/over-limit redirect), `503` (direct file locked or unreadable), or a forwarded upstream failure status. |
+| `GET /source-pack/{sessionKey}` | `MapGet("/source-pack/{sessionKey}")` | All files of the session in one `odvsp1` stream; an unreadable file or a refused upstream redirect becomes an `ok: false` frame. |
 
 ### Flow 1: handoff and viewer start
 
@@ -268,31 +275,47 @@ Per file, the bundle factory chooses the URL like this:
 `/source/{sessionKey}/{fileIndex}`:
 
 - Direct file: `Results.File` with `enableRangeProcessing: true` and
-  `Cache-Control` from `sourceCacheControl`.
+  `Cache-Control` from `sourceCacheControl`. An `UnauthorizedAccessException`
+  answers `403`; any other `IOException` (for example a locked file) answers
+  `503`, and a file that vanished between resolution and open answers `404`.
 - Proxied file: waits for a `WebClientSourceProxyLimiter` slot, then
   `ProxyWebClientSourceAsync` fetches the URL with `HttpClient`
-  (`"ODVGateway.RemoteInline"`). It forwards the session's `aspxAuth` and
-  `sessionId` values as cookies named in `remoteInlineSources.aspxAuthCookieNames`
-  and `sessionCookieNames`. It retries on 408, 429 and 5xx up to
-  `remoteInlineSources.retryCount` times with a linear back-off, and times out
-  each attempt after `remoteInlineSources.requestTimeoutMs`. Responses larger
-  than `maxSourceProxyBytes` return `502`. A response without
-  `Content-Length` is buffered fully (spilling to disk above 64 KiB) before the
-  first byte is sent.
+  (`"ODVGateway.RemoteInline"`). The primary handler is a `SocketsHttpHandler`
+  with `UseCookies = false` and `AllowAutoRedirect = false`, so upstream
+  `Set-Cookie` headers are never stored in a cookie jar shared between
+  sessions. It forwards the session's `aspxAuth` and `sessionId` values as
+  cookies named in `remoteInlineSources.aspxAuthCookieNames` and
+  `sessionCookieNames`. Redirects (301/302/303/307/308) are followed manually,
+  at most 5 hops, and every hop is checked with
+  `WebClientFallbackUrlBuilder.IsAllowedFallbackUrl` against the same
+  `requireSameHost` / `allowedHosts` rule before the `Cookie` header is
+  attached; a refused redirect, invalid location or over-limit chain returns
+  `502`. It retries on 408, 429 and 5xx up to `remoteInlineSources.retryCount`
+  times with a linear back-off, and times out each attempt after
+  `remoteInlineSources.requestTimeoutMs`. Responses larger than
+  `maxSourceProxyBytes` return `502`. A response without `Content-Length` is
+  buffered fully (spilling to disk above 64 KiB) before the first byte is sent.
+  A client disconnect cancels the upstream fetch and is not logged as a proxy
+  failure.
 
 `/source-pack/{sessionKey}` always reads every file through the gateway: direct
-when possible, otherwise from the fallback URL with the same cookies and
-retries. It ignores the proxy threshold but shares the proxy limiter with
-`/source`. Direct files are buffered and checked against their expected length
-before the frame header is written. A truncation, read failure or failed file
-becomes a frame with `ok: false` and an error text; the stream continues.
+when possible, otherwise from the fallback URL with the same cookies, retries
+and the same no-cookie, per-hop-validated redirect client. It ignores the proxy
+threshold but shares the proxy limiter with `/source`. Direct files are buffered
+and checked against their expected length before the frame header is written. A
+truncation, read failure, refused upstream redirect or failed file becomes a
+frame with `ok: false` and an error text; the stream continues.
 
 ### Flow 3: health probe
 
 `GET /health` resolves the dist folder again, counts active sessions (pruning
 expired ones), and returns configuration values: limits, whether direct files
-are enabled, the number of trusted roots and allowed initiators, and the guard
-rejection count. It returns the literal dist path only when
+are enabled, the number of trusted roots, the number of valid allowed
+initiators (`allowedInitiatorCount`, from
+`WebClientHandoffGuard.GetInitiatorConfigurationStatus`), the invalid entry
+count (`invalidInitiatorCount`), whether the allowlist fails closed
+(`initiatorListFailsClosed`), and the guard rejection count. Entry texts are not
+included. It returns the literal dist path only when
 `exposeOpenDocViewerDistPathInHealth` is true.
 
 ## 4. Data
@@ -385,8 +408,9 @@ services read `IOptionsMonitor` and observe changed files without a restart:
 `OpenDocViewerDistResolver`, `OpenDocViewerBundleFactory` and
 `WebClientSourceProxyLimiter`. Startup-only validation and host/middleware setup
 still use `startupOptions` in `Program.cs`: trusted-root validation,
-`maxPrepBodyBytes` for the Kestrel and `FormOptions` limits,
-`contentSecurityPolicy`, and `forwardedProxy`. Restart after changing those
+`maxPrepBodyBytes` for the Kestrel, in-process IIS (`IISServerOptions`) and
+`FormOptions` limits, `contentSecurityPolicy`, and `forwardedProxy`. Restart
+after changing those
 host/middleware settings. The static-file dist folder is also fixed at startup.
 `ContentTypeMapper` reads `contentTypes` once through `IOptions`.
 
@@ -408,7 +432,8 @@ Settings that change behaviour most:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty means every initiator is accepted. |
+| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty means every initiator is accepted. Invalid entries are ignored and logged; if every configured entry is unparseable the guard fails closed and refuses every handoff. |
+| `maxPrepBodyBytes` | 50 MiB | `/prep` body cap for Kestrel, in-process IIS (`IISServerOptions`) and `FormOptions`; a larger body answers `413`. |
 | `trustClientFilePath` / `trustedSourceRoots` | `false` / `[]` | Turns direct file reads on and limits them to these roots. |
 | `useBundleUrlHandoff` | `true` | Redirect to `?bundleUrl=` instead of inline bootstrap. |
 | `webClientSourceFallback.proxyThroughGatewayAboveSourceCount` | `1000` | Below it the browser fetches WebClient URLs itself. |
@@ -447,8 +472,11 @@ rests on four mechanisms:
    `?sessiondata=` and on `?bundleUrl=` requests. It accepts a request whose
    `Referer` matches an allowed URL (scheme, host, port and path prefix) or
    whose `Origin` matches an allowed origin without a path. An empty list
-   accepts everything. Missing headers are rejected unless
-   `allowMissingInitiatorHeaders` is true.
+   accepts everything. Entries that cannot be parsed are ignored and logged
+   once per distinct configuration; if entries are configured and none parses,
+   the guard fails closed and rejects every handoff
+   (`GetInitiatorConfigurationStatus().FailsClosed`). Missing headers are
+   rejected unless `allowMissingInitiatorHeaders` is true.
 2. **Unguessable session keys.** `/bundle`, `/source` and `/source-pack` are not
    guarded by the initiator check. They require the 256-bit random
    `sessionKey` (`SessionKeyFactory.CreateSessionKey`). Anyone who holds a
@@ -457,10 +485,14 @@ rests on four mechanisms:
    normalises an absolute client path with `Path.GetFullPath` and accepts it
    only below a normalised trusted root. The check is lexical; it does not
    resolve symbolic links or junctions inside a root.
-4. **Outbound host allowlist.** `WebClientFallbackUrlBuilder` drops absolute
-   fallback URLs on other hosts unless they are in `allowedHosts`
+4. **Outbound host allowlist.** `WebClientFallbackUrlBuilder.IsAllowedFallbackUrl`
+   drops absolute fallback URLs on other hosts unless they are in `allowedHosts`
    (`requireSameHost`, default `true`). Relative URLs always resolve against
-   the incoming request host.
+   the incoming request host. The WebClient HTTP client (`ODVGateway.RemoteInline`)
+   uses a `SocketsHttpHandler` with `UseCookies = false` (no shared cookie jar)
+   and `AllowAutoRedirect = false`; redirects are followed manually, at most 5
+   hops, and every hop is re-checked with the same rule before the per-session
+   `Cookie` header is attached.
 
 Trust boundaries:
 
@@ -482,8 +514,10 @@ Trust boundaries:
 
 Audit trail: there is no dedicated audit log. NLog records, with the request's
 correlation ID: guard rejections with reason and initiator (scheme, host and
-path only), prepared sessions with document and file counts, missing sessions,
-direct-path rejections, and proxy failures. Proxy logs name the source as
+path only), invalid `allowedInitiatorUrls` entries (once per distinct
+configuration), prepared sessions with document and file counts, missing sessions,
+direct-path rejections, and proxy failures (a client disconnect is not logged
+as a proxy failure). Proxy logs name the source as
 `configured-webclient-source` instead of the URL (`GatewayLogNames`). The
 gateway does not log the `sessiondata` query value or its decoded `sessionId`
 and `aspxAuth`; its NLog layout records log messages rather than request URLs.
@@ -551,7 +585,9 @@ manual dispatch.
   IIS stdout log is off in `web.config`.
 - **Health.** `GET /health` returns `503` when the dist folder is missing. It
   does not check trusted roots or the WebClient. Counters to watch:
-  `activeSessions`, `sessionCapacityRejections`, `webClientHandoff.rejectedCount`.
+  `activeSessions`, `sessionCapacityRejections`, `webClientHandoff.rejectedCount`,
+  and the allowlist summary `webClientHandoff.allowedInitiatorCount` /
+  `invalidInitiatorCount` / `initiatorListFailsClosed`.
 - **Bundle diagnostics.** `/bundle` responses carry `X-ODVGateway-*` headers
   with route counts and build time (`ApplyBundleDiagnosticsHeaders`).
 - **Upgrade.** Replace the application files and keep the site
@@ -565,14 +601,16 @@ Known failure modes:
 
 | Symptom | Cause in code |
 | --- | --- |
-| `403` on `/prep` or the viewer | Initiator not in `allowedInitiatorUrls`, or an extra `Referrer-Policy` from IIS or a proxy stripped the `Referer` on the redirect (comment in `RenderViewerAsync` and `web.config`). The rejection log names the refused initiator. |
+| `403` on `/prep` or the viewer | Initiator not in `allowedInitiatorUrls`, the configured list failed closed because no entry could be parsed (the startup warning names the invalid entries), or an extra `Referrer-Policy` from IIS or a proxy stripped the `Referer` on the redirect (comment in `RenderViewerAsync` and `web.config`). The rejection log names the refused initiator. |
 | `403` on `/source` for a trusted file path | The file resolved under `trustedSourceRoots` but the OS denied the data read; fix the file ACL. (`404` means not found; the other `403` means `trustClientFilePath` is off.) |
+| `413` on `/prep` | Request body above `maxPrepBodyBytes`; Kestrel, in-process IIS (`IISServerOptions`) and the gateway's own reader enforce the same limit. |
+| `503` on `/source` for a direct file | The file resolved under `trustedSourceRoots` but opening it failed with an `IOException` other than not-found, for example another process holds it locked. A file that vanished answers `404`. |
 | "Prepared ODVGateway session was not found" (`404`) | `/prep` did not arrive within `prepHandoffWaitMilliseconds`, the session expired, the process restarted, or a second instance served the request. |
 | `429` on `/prep` | `maxConcurrentSessions` reached. |
 | `503` status page or `/health` degraded | No readable `index.html` in the dist folder. |
 | Viewer assets `404` after fixing the dist path | Static files are bound to the dist folder found at startup; restart the app. |
 | Startup fails with a `TrustedSourceRoots` message | `trustClientFilePath=true` with empty or relative roots. |
-| `502` on `/source` or `ok:false` frames | File above `maxSourceProxyBytes` / `maxSourcePackFrameBytes`. |
+| `502` on `/source` or `ok:false` frames | File above `maxSourceProxyBytes` / `maxSourcePackFrameBytes`, or a WebClient redirect refused because it left `requireSameHost` / `allowedHosts`, had an invalid location, or exceeded 5 hops. |
 | Viewer reads from WebClient directly despite a session | `useBundleUrlHandoff=false` inside a WebClient page (`GetUseBundleUrlHandoffWarning`). |
 | Printing hangs | A second CSP or a policy without `blob:` in `frame-src`/`connect-src` (comment on `DefaultContentSecurityPolicy`). |
 

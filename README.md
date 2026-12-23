@@ -128,8 +128,8 @@ tool is not part of the build output or any package.
 | --- | --- | --- |
 | `sessionTtlMinutes` | 30 | Effective minimum is 5 minutes; lower values are clamped and a startup warning is logged. |
 | `maxConcurrentSessions` | 50 000 | Per-process; new `/prep` requests receive 429 when full. |
-| `maxPrepBodyBytes` | 50 MiB | Caps the `/prep` body. Kestrel and `FormOptions` read this limit at startup, so restart after changing it. The shipped IIS request-filtering limit is also 50 MiB; raise that limit with this setting. |
-| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty list **means "everything allowed"** (the guard fails open so a fresh clone can run locally without a configured allowlist). Production deployments must name the host WebClient pages that may start viewer sessions, otherwise the gateway accepts any initiator. |
+| `maxPrepBodyBytes` | 50 MiB | Caps the `/prep` body. Kestrel, `FormOptions` and (in-process IIS) `IISServerOptions.MaxRequestBodySize` read this limit at startup, so restart after changing it. A `/prep` body above the limit answers `413` with a JSON error. The shipped IIS request-filtering limit (`maxAllowedContentLength` in `web.config`) is also 50 MiB; raise that limit with this setting. |
+| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty list **means "everything allowed"** (the guard fails open so a fresh clone can run locally without a configured allowlist). Production deployments must name the host WebClient pages that may start viewer sessions, otherwise the gateway accepts any initiator. Entries that cannot be parsed (for example `*.example.se` or `*`) are ignored and logged; if every configured entry is unparseable the guard **fails closed** and refuses every handoff. Startup logs a warning naming the invalid entries (and saying every handoff will be refused when the list fails closed). `/health` reports `allowedInitiatorCount` (valid entries only), `invalidInitiatorCount` and `initiatorListFailsClosed`; entry texts are not reported. |
 | `webClientHandoff.allowMissingInitiatorHeaders` | `false` | Compatibility escape hatch; startup logs a warning when enabled. |
 
 The store is process-local and non-durable. Restarts drop pending
@@ -162,7 +162,7 @@ changed by this repository alone.
 | `useBundleUrlHandoff` | `true` | Redirect `?sessiondata=` to `?bundleUrl=`. Keep enabled for large batches; the inline HTML stays small and the bundle is fetched as one JSON request. **Operational caveat:** `false` is not an equivalent mode when OpenDocViewer runs inside the WebClient page. Without a `?bundleUrl=`, OpenDocViewer's bootstrap prefers the same-origin parent (WebClient) payload over the gateway's inline bundle, so the viewer can bypass the prepared gateway session and its source-pack transport and fetch every source directly from WebClient. Startup logs a warning when this is disabled (with an explicit note when `webClientHandoff.allowedInitiatorUrls` is set). Only disable it for a standalone viewer with no parent payload. |
 | `sourceCacheControl` | `no-store` | Cache header for streamed source files. |
 | `webClientSourceFallback.enabled` | `true` | Enables WebClient ticket-stream fallback when direct files are not readable. |
-| `webClientSourceFallback.requireSameHost` | `true` | Reject fallback URLs whose host differs from the gateway request. |
+| `webClientSourceFallback.requireSameHost` | `true` | Reject fallback URLs whose host differs from the gateway request. Applies to every outbound fetch and to every redirect hop: the gateway's WebClient HTTP client keeps no cookie jar, follows redirects manually (at most 5 hops) and checks each hop against this rule (or `allowedHosts`) before attaching the session `Cookie` header. A refused, invalid or over-limit redirect answers `502` on `/source` and an `ok:false` frame in a source pack. |
 | `webClientSourceFallback.proxyThroughGateway` | `true` | Proxy fallback bytes through the gateway instead of handing the ticket URL to the viewer. |
 | `webClientSourceFallback.proxyThroughGatewayAboveSourceCount` | `1000` | Below this count the viewer is given the WebClient ticket URL; above it the gateway proxies. |
 | `webClientSourceFallback.proxyMaxConcurrency` | `14` | Shared per-process cap for upstream host fetches from both `/source` and `/source-pack`. |
@@ -170,7 +170,16 @@ changed by this repository alone.
 | `maxSourceProxyBytes` | `0` (follows `maxSourcePackFrameBytes`) | Per-response cap for the proxied `/source` path. |
 | `sourcePackStreamBufferBytes` | 128 KiB | Stream copy chunk size (clamped to 4 KiB – 1 MiB). |
 | `inlineSources.*` | `enabled: false`; other values in `appsettings.json` | Bound and reported by `/health` only. The current bundle factory never embeds source bytes in the bundle (`OpenDocViewerBundleFactory.BuildViewerFile` sets `InlineBase64 = null`), because WebClient tickets can be one-use. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-configuration). |
-| `remoteInlineSources.*` | `enabled: false`; other values in `appsettings.json` | No prefetch happens. Only `requestTimeoutMs`, `retryCount`, `retryBaseDelayMs`, `aspxAuthCookieNames` and `sessionCookieNames` are used, by the `/source` proxy and the source pack when they fetch from WebClient. The other keys are reported by `/health` only. |
+| `remoteInlineSources.*` | `enabled: false`; other values in `appsettings.json` | No prefetch happens. Only `requestTimeoutMs`, `retryCount`, `retryBaseDelayMs`, `aspxAuthCookieNames` and `sessionCookieNames` are used, by the `/source` proxy and the source pack when they fetch from WebClient. Those fetches use an HTTP client with no cookie jar (`UseCookies = false`) and manual redirects (at most 5 hops, each checked against the host rule before the `Cookie` header is attached). The other keys are reported by `/health` only. |
+
+### HTTP status codes
+
+| Response | Meaning |
+| --- | --- |
+| `413` on `/prep` | Request body larger than `maxPrepBodyBytes`, either from `Content-Length` or from the Kestrel / IIS in-process body limit. |
+| `502` on `/source` | Upstream WebClient fetch failed, the proxied response exceeded `maxSourceProxyBytes`, or the upstream redirect left the allowed hosts (`requireSameHost` / `allowedHosts`), had an invalid location, or exceeded 5 hops. |
+| `503` on `/source` | A direct file resolved under `trustedSourceRoots` but could not be opened (`IOException`, for example a file locked by another process). A file that vanished between resolution and open answers `404`. |
+| `ok:false` frame in `/source-pack` | Same upstream failures as the `/source` `502` (including a refused redirect) and unreadable direct files end that file's frame with `ok: false` and an error text; the stream continues. |
 
 ### Reverse proxy
 
