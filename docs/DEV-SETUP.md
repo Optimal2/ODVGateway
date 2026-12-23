@@ -81,7 +81,9 @@ ODVGateway/
   expected status-code signal for a degraded instance.
   `webClientHandoff.allowedInitiatorCount` counts only valid configured
   initiator entries: an entry containing `://` counts only when it parses
-  as an absolute http(s) URL with a plausible host. `invalidInitiatorCount`
+  as an absolute http(s) URL with a plausible host, as must an entry naming
+  the `http`/`https` scheme with a single slash or none (for example
+  `https:/x.se` is invalid). `invalidInitiatorCount`
   and `initiatorListFailsClosed` show unparseable entries and an allowlist
   that refuses every handoff. Entry texts are not reported.
 - `GET /` should render the OpenDocViewer viewer page (when the dev
@@ -201,7 +203,11 @@ disabled unless a deployment deliberately accepts the behavior described above.
 accepts every initiator, so production must name the trusted handoff pages.
 An entry containing `://` is parsed only as an absolute URL and must be an
 http(s) URI with a plausible host, so `https://*.example.se`, non-http(s)
-schemes and a bare `https://` are invalid. Entries that cannot be parsed
+schemes and a bare `https://` are invalid, as are entries naming the
+`http`/`https` scheme with a single slash or none (for example `https:/x.se`);
+the host-only fallback applies only to entries without an `http`/`https`
+scheme token, so `host:port` entries such as `host:8080` stay valid.
+Entries that cannot be parsed
 (for example `*.example.se`) are ignored and logged; if every configured
 entry is unparseable the handoff guard fails closed and refuses every
 handoff, and startup logs a warning naming the invalid entries. Keep the shipped `maxPrepBodyBytes` (50 MiB) aligned with the IIS

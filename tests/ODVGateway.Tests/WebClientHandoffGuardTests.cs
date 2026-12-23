@@ -220,6 +220,32 @@ public sealed class WebClientHandoffGuardTests
         Assert.Contains("only entries that cannot be parsed", warning);
     }
 
+    [Theory]
+    [InlineData("https:/x.se")]
+    [InlineData("HTTPS:/X.SE")]
+    [InlineData("http:/x.se")]
+    public void Validate_SingleSlashSchemeEntry_IsInvalidAndFailsClosed(string invalidEntry)
+    {
+        var logger = new ListLogger<WebClientHandoffGuard>();
+        var guard = CreateGuard(allowedInitiatorUrls: [invalidEntry], logger: logger);
+        var status = guard.GetInitiatorConfigurationStatus();
+
+        Assert.Equal(0, status.ValidCount);
+        Assert.Equal([invalidEntry], status.InvalidEntries);
+        Assert.True(status.FailsClosed);
+
+        var request = CreateRequest();
+        request.Headers.Referer = "https://anything.example/app";
+        var result = guard.Validate(request);
+
+        Assert.False(result.IsAllowed);
+        Assert.Equal(1, guard.RejectedCount);
+
+        var warning = Assert.Single(logger.Warnings);
+        Assert.Contains(invalidEntry, warning);
+        Assert.Contains("only entries that cannot be parsed", warning);
+    }
+
     [Fact]
     public void Validate_MixedValidAndWildcardSchemeEntry_KeepsValidEntryAndLogsWildcardAsInvalid()
     {
@@ -359,6 +385,36 @@ public sealed class WebClientHandoffGuardTests
         Assert.Equal(0, status.ValidCount);
         Assert.Equal(["https://*.example.se"], status.InvalidEntries);
         Assert.True(status.FailsClosed);
+    }
+
+    [Fact]
+    public void GetInitiatorConfigurationStatus_ImplausibleHostEntry_IsInvalidAndFailsClosed()
+    {
+        var guard = CreateGuard(allowedInitiatorUrls: ["-a"]);
+
+        var status = guard.GetInitiatorConfigurationStatus();
+
+        Assert.Equal(0, status.ValidCount);
+        Assert.Equal(["-a"], status.InvalidEntries);
+        Assert.True(status.FailsClosed);
+    }
+
+    [Fact]
+    public void GetInitiatorConfigurationStatus_HostPortAndIpv6Entries_AreValid()
+    {
+        var guard = CreateGuard(
+            allowedInitiatorUrls:
+            [
+                "host:8080",
+                "localhost:8443",
+                "[::1]:8443"
+            ]);
+
+        var status = guard.GetInitiatorConfigurationStatus();
+
+        Assert.Equal(3, status.ValidCount);
+        Assert.Empty(status.InvalidEntries);
+        Assert.False(status.FailsClosed);
     }
 
     [Fact]

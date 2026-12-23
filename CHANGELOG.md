@@ -118,6 +118,14 @@ for its `0.1.x` release line.
   `https://` are invalid instead of falling through to the host-only branch. A list of only such
   entries fails closed (`allowedInitiatorCount=0`, `invalidInitiatorCount=1`), is logged, and
   triggers the all-invalid startup warning.
+- `webClientHandoff.allowedInitiatorUrls` entries naming the `http`/`https` scheme with a
+  single slash or none (for example `https:/x.se`) are invalid: the token before the first `:`
+  is the `http`/`https` scheme in any letter case, so the entry never falls through to the
+  host-only branch (where `https://https:/x.se` parsed with host `https`). A list of only such
+  entries fails closed, is logged, and triggers the all-invalid startup warning. `host:port`
+  entries such as `host:8080` and `localhost:8443`, bracketed IPv6 entries such as `[::1]:8443`,
+  bare host names, `/path` entries, valid absolute URLs and the intentionally empty list are
+  unchanged.
 
 ## [0.1.46] - 2026-12-01
 

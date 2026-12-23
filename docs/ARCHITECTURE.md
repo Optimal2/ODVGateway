@@ -66,7 +66,7 @@ registered as singletons in `Program.cs`.
 | Host and endpoints | `Program.cs` | Middleware pipeline, endpoint mapping, `/source` proxy, `/source-pack` writer, startup validation. |
 | Options | `Options/ODVGatewayOptions.cs` | The `ODVGateway` configuration section and its defaults. |
 | Models | `Models/WebClientModels.cs`, `Models/GatewaySession.cs`, `Models/OpenDocViewerBundleModels.cs` | WebClient input shapes, the stored session, the viewer bundle shape. |
-| `WebClientHandoffGuard` | `Services/WebClientHandoffGuard.cs` | Checks `Referer`/`Origin` against `webClientHandoff.allowedInitiatorUrls`; an entry containing `://` counts only as an absolute http(s) URL with a plausible host (the host-only fallback applies only to entries without `://`); fails closed when none parses. |
+| `WebClientHandoffGuard` | `Services/WebClientHandoffGuard.cs` | Checks `Referer`/`Origin` against `webClientHandoff.allowedInitiatorUrls`; an entry containing `://` counts only as an absolute http(s) URL with a plausible host, as must an entry naming the `http`/`https` scheme with a single slash or none (for example `https:/x.se` is invalid); the host-only fallback applies only to entries without an `http`/`https` scheme token, so `host:8080` stays valid; fails closed when none parses. |
 | `WebClientPrepReader` | `Services/WebClientPrepReader.cs` | Reads the `/prep` JSON body with a byte cap. |
 | `WebClientSessionDataDecoder` | `Services/WebClientSessionDataDecoder.cs` | Decodes the base64 JSON `?sessiondata=` token. |
 | `SessionKeyFactory` | `Services/SessionKeyFactory.cs` | Random public session key; SHA-256 handoff lookup key. |
@@ -436,7 +436,7 @@ Settings that change behaviour most:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty means every initiator is accepted. An entry containing `://` is valid only as an absolute http(s) URL with a plausible host; the host-only fallback applies only to entries without `://`. Invalid entries are ignored and logged; if every configured entry is unparseable the guard fails closed and refuses every handoff. |
+| `webClientHandoff.allowedInitiatorUrls` | `[]` | Empty means every initiator is accepted. An entry containing `://` is valid only as an absolute http(s) URL with a plausible host, as is required of an entry naming the `http`/`https` scheme with a single slash or none (for example `https:/x.se` is invalid); the host-only fallback applies only to entries without an `http`/`https` scheme token, so `host:8080` stays valid. Invalid entries are ignored and logged; if every configured entry is unparseable the guard fails closed and refuses every handoff. |
 | `maxPrepBodyBytes` | 50 MiB | `/prep` body cap for Kestrel, in-process IIS (`IISServerOptions`) and `FormOptions`; a larger body answers `413`. |
 | `trustClientFilePath` / `trustedSourceRoots` | `false` / `[]` | Turns direct file reads on and limits them to these roots. |
 | `useBundleUrlHandoff` | `true` | Redirect to `?bundleUrl=` instead of inline bootstrap. |

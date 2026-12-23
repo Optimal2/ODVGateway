@@ -90,6 +90,34 @@ public sealed class InitiatorStatusStartupTests
     }
 
     [Fact]
+    public async Task Health_SingleSlashSchemeInitiator_ReportsZeroValidOneInvalidAndFailsClosed()
+    {
+        var distPath = CreateDistDirectory();
+        try
+        {
+            using var factory = new InitiatorFactory(
+                distPath,
+                allowedInitiatorUrls: ["https:/x.se"]);
+            using var client = factory.CreateClient();
+
+            var payload = await GetHealthAsync(client);
+
+            Assert.Equal(
+                0,
+                payload["webClientHandoff"]!["allowedInitiatorCount"]!.GetValue<int>());
+            Assert.Equal(
+                1,
+                payload["webClientHandoff"]!["invalidInitiatorCount"]!.GetValue<int>());
+            Assert.True(
+                payload["webClientHandoff"]!["initiatorListFailsClosed"]!.GetValue<bool>());
+        }
+        finally
+        {
+            DeleteTempDirectory(distPath);
+        }
+    }
+
+    [Fact]
     public async Task Health_MixedValidAndWildcardSchemeInitiator_ReportsOneValidOneInvalid()
     {
         var distPath = CreateDistDirectory();
