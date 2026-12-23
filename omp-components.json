@@ -1,11 +1,11 @@
 {
   "manifestVersion": 1,
   "repositoryKey": "odvgateway",
-  "repositoryVersion": "0.1.95",
+  "repositoryVersion": "0.1.96",
   "moduleDefinitions": [
     {
       "moduleKey": "odvgateway",
-      "definitionVersion": "0.1.65",
+      "definitionVersion": "0.1.66",
       "path": "odvgateway.module-definition.json"
     }
   ],
@@ -17,7 +17,7 @@
       "appKey": "odvgateway_webapp",
       "packageType": "web-app",
       "targetName": "odvgateway",
-      "version": "0.1.95",
+      "version": "0.1.96",
       "projectPath": "src/ODVGateway",
       "artifactConfigurationFiles": [
         {
