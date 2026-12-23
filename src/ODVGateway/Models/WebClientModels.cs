@@ -10,7 +10,15 @@ public sealed class WebClientSessionData
 
     public string? AspxAuth { get; set; }
 
-    public List<string> CaseIds { get; set; } = [];
+    // An explicit JSON null deserializes through this setter, so normalize it
+    // to an empty list: a null list means "no ids", never a crash downstream.
+    public List<string> CaseIds
+    {
+        get => _caseIds ?? [];
+        set => _caseIds = value ?? [];
+    }
+
+    private List<string>? _caseIds = [];
 }
 
 public sealed class WebClientPrepRequest
@@ -21,7 +29,14 @@ public sealed class WebClientPrepRequest
 
     public string? AspxAuth { get; set; }
 
-    public List<WebClientPortableDocument> PortableDocuments { get; set; } = [];
+    // See CaseIds: explicit JSON null means "no documents".
+    public List<WebClientPortableDocument> PortableDocuments
+    {
+        get => _portableDocuments ?? [];
+        set => _portableDocuments = value ?? [];
+    }
+
+    private List<WebClientPortableDocument>? _portableDocuments = [];
 }
 
 public sealed class WebClientPortableDocument
@@ -35,9 +50,21 @@ public sealed class WebClientPortableDocument
     [JsonPropertyName("sourceid")]
     public string? SourceId { get; set; }
 
-    public List<WebClientMetadataField> MetaData { get; set; } = [];
+    // See CaseIds: explicit JSON null means "no metadata" / "no files".
+    public List<WebClientMetadataField> MetaData
+    {
+        get => _metaData ?? [];
+        set => _metaData = value ?? [];
+    }
 
-    public List<string> FileData { get; set; } = [];
+    public List<string> FileData
+    {
+        get => _fileData ?? [];
+        set => _fileData = value ?? [];
+    }
+
+    private List<WebClientMetadataField>? _metaData = [];
+    private List<string>? _fileData = [];
 }
 
 public sealed class WebClientMetadataField

@@ -18,7 +18,9 @@ public static class SessionKeyFactory
 
     public static string CreateHandoffLookupKey(WebClientPrepRequest prep)
     {
-        var documentIds = prep.PortableDocuments
+        // The models normalize explicit JSON null to an empty list; the
+        // fallbacks below keep programmatically built requests safe as well.
+        var documentIds = (prep.PortableDocuments ?? [])
             .Select(document => document.DocumentId)
             .ToArray();
 
@@ -31,21 +33,21 @@ public static class SessionKeyFactory
             sessionData.UserId,
             sessionData.SessionId,
             sessionData.AspxAuth,
-            sessionData.CaseIds);
+            sessionData.CaseIds ?? []);
     }
 
     private static string CreateHandoffLookupKey(
         string? userId,
         string? sessionId,
         string? aspxAuth,
-        IEnumerable<string?> documentIds)
+        IEnumerable<string?>? documentIds)
     {
         var builder = new StringBuilder();
         AppendPart(builder, userId);
         AppendPart(builder, sessionId);
         AppendPart(builder, aspxAuth);
 
-        foreach (var documentId in documentIds)
+        foreach (var documentId in documentIds ?? [])
         {
             AppendPart(builder, documentId);
         }

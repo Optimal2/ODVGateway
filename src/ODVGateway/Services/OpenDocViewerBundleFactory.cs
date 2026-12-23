@@ -38,9 +38,12 @@ public sealed class OpenDocViewerBundleFactory
             .GroupBy(file => file.DocumentIndex)
             .ToDictionary(group => group.Key, group => group.ToArray());
 
-        for (var documentIndex = 0; documentIndex < session.Prep.PortableDocuments.Count; documentIndex++)
+        // The models normalize explicit JSON null to an empty list; the
+        // fallback below keeps programmatically built sessions safe as well.
+        var prepDocuments = session.Prep.PortableDocuments ?? [];
+        for (var documentIndex = 0; documentIndex < prepDocuments.Count; documentIndex++)
         {
-            var sourceDocument = session.Prep.PortableDocuments[documentIndex];
+            var sourceDocument = prepDocuments[documentIndex];
             var documentId = !string.IsNullOrWhiteSpace(sourceDocument.DocumentId)
                 ? sourceDocument.DocumentId.Trim()
                 : $"document-{documentIndex + 1}";
@@ -252,7 +255,9 @@ public sealed class OpenDocViewerBundleFactory
 
     private static int? ResolveDocumentPageCountHint(WebClientPortableDocument document)
     {
-        var pageCountField = document.MetaData.FirstOrDefault(field =>
+        // The models normalize explicit JSON null to an empty list; the
+        // fallback below keeps programmatically built documents safe as well.
+        var pageCountField = (document.MetaData ?? []).FirstOrDefault(field =>
             string.Equals(field.Id, "504", StringComparison.OrdinalIgnoreCase));
         return TryParsePositiveInt(pageCountField?.Value);
     }
@@ -308,7 +313,9 @@ public sealed class OpenDocViewerBundleFactory
         var meta = new List<OpenDocViewerMetadataRecord>();
         var metaById = new Dictionary<string, OpenDocViewerMetadataRecord>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var field in document.MetaData)
+        // The models normalize explicit JSON null to an empty list; the
+        // fallback below keeps programmatically built documents safe as well.
+        foreach (var field in document.MetaData ?? [])
         {
             if (string.IsNullOrWhiteSpace(field.Id))
             {

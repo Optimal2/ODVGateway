@@ -235,18 +235,22 @@ public sealed class GatewaySessionStore
 
     private static IReadOnlyList<GatewaySourceFile> BuildSourceFiles(WebClientPrepRequest prep)
     {
+        // The models normalize explicit JSON null to an empty list; the
+        // fallbacks below keep programmatically built requests safe as well.
+        var documents = prep.PortableDocuments ?? [];
         var files = new List<GatewaySourceFile>();
 
-        for (var documentIndex = 0; documentIndex < prep.PortableDocuments.Count; documentIndex++)
+        for (var documentIndex = 0; documentIndex < documents.Count; documentIndex++)
         {
-            var document = prep.PortableDocuments[documentIndex];
+            var document = documents[documentIndex];
             var documentId = !string.IsNullOrWhiteSpace(document.DocumentId)
                 ? document.DocumentId.Trim()
                 : $"document-{documentIndex + 1}";
 
-            for (var fileIndex = 0; fileIndex < document.FileData.Count; fileIndex++)
+            var fileData = document.FileData ?? [];
+            for (var fileIndex = 0; fileIndex < fileData.Count; fileIndex++)
             {
-                var parsed = FileTicket.Parse(document.FileData[fileIndex]);
+                var parsed = FileTicket.Parse(fileData[fileIndex]);
                 files.Add(new GatewaySourceFile
                 {
                     Index = files.Count,
