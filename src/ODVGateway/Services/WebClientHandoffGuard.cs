@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
 using Microsoft.Extensions.Options;
 using ODVGateway.Options;
@@ -6,24 +7,84 @@ namespace ODVGateway.Services;
 
 public sealed class WebClientHandoffGuard
 {
-    private readonly IOptionsMonitor<ODVGatewayOptions> _options;
-    private long _rejectedCount;
+    // Synthetic http(s) origin used when classifying configured entries
+    // outside an HTTP request. Relative ("/app") and host-only
+    // ("webclient.example") entries only need an http(s) scheme and a host
+    // to parse, which is exactly how they resolve for a real request.
+    private const string ClassificationScheme = "https";
+    private const string ClassificationHost = "gateway.invalid";
 
-    public WebClientHandoffGuard(IOptionsMonitor<ODVGatewayOptions> options)
+    private readonly IOptionsMonitor<ODVGatewayOptions> _options;
+    private readonly ILogger<WebClientHandoffGuard> _logger;
+    private readonly object _invalidLogLock = new();
+    private long _rejectedCount;
+    private string? _lastLoggedInvalidConfiguration;
+
+    public WebClientHandoffGuard(
+        IOptionsMonitor<ODVGatewayOptions> options,
+        ILogger<WebClientHandoffGuard> logger)
     {
         _options = options;
+        _logger = logger;
     }
 
     public long RejectedCount => Interlocked.Read(ref _rejectedCount);
 
+    /// <summary>
+    /// Classifies the currently configured <c>webClientHandoff.allowedInitiatorUrls</c>
+    /// entries into valid and invalid entries. Reads the current options value on
+    /// every call (no caching, no logging side effect), so it can be used by the
+    /// startup warning and by <c>/health</c> to report the effective allowlist.
+    /// </summary>
+    /// <remarks>
+    /// Blank entries are ignored and never count as configured or invalid. A
+    /// relative entry (<c>/path</c>) or a host-only entry (<c>host[:port]</c>) is
+    /// classified as valid when it parses against an http(s) origin, matching
+    /// how <see cref="Validate"/> resolves it for a real request; absolute
+    /// entries must be http(s) URIs.
+    /// </remarks>
+    public InitiatorConfigurationStatus GetInitiatorConfigurationStatus()
+    {
+        var handoffOptions = _options.CurrentValue.WebClientHandoff;
+        var classification = ClassifyAllowedInitiators(
+            handoffOptions.AllowedInitiatorUrls,
+            ClassificationScheme,
+            ClassificationHost);
+        return new InitiatorConfigurationStatus(
+            classification.ValidEntries.Count,
+            classification.InvalidEntries,
+            FailsClosed: classification.ConfiguredEntryCount > 0 && classification.ValidEntries.Count == 0);
+    }
+
     public HandoffGuardResult Validate(HttpRequest request)
     {
         var options = _options.CurrentValue.WebClientHandoff;
-        var allowedInitiators = NormalizeAllowedInitiators(request, options.AllowedInitiatorUrls);
-        if (allowedInitiators.Count == 0)
+        var classification = ClassifyAllowedInitiators(
+            options.AllowedInitiatorUrls,
+            request.Scheme,
+            request.Host.Value ?? string.Empty);
+        LogInvalidEntriesOnce(options.AllowedInitiatorUrls, classification);
+
+        if (classification.ConfiguredEntryCount == 0)
         {
+            // Intentionally empty list: the legacy fail-open development mode.
             return HandoffGuardResult.Allowed();
         }
+
+        if (classification.ValidEntries.Count == 0)
+        {
+            // Entries are configured but none parses. Allowing the request would
+            // turn a typo in the configuration into "everything allowed", so the
+            // guard fails closed instead of treating the list as empty.
+            return Reject(
+                "webClientHandoff.allowedInitiatorUrls is configured but no entry could be parsed, " +
+                "so the handoff guard rejects the request.",
+                TryGetSafeInitiator(request.Headers.Referer) ?? TryGetSafeInitiator(request.Headers.Origin));
+        }
+
+        var allowedInitiators = classification.ValidEntries
+            .Distinct()
+            .ToArray();
 
         if (TryMatchHeader(request.Headers.Referer, allowedInitiators, includePath: true, out var referer))
         {
@@ -61,6 +122,110 @@ public sealed class WebClientHandoffGuard
         return HandoffGuardResult.Rejected(reason, initiator);
     }
 
+    private void LogInvalidEntriesOnce(
+        IEnumerable<string>? configuredUrls,
+        InitiatorClassification classification)
+    {
+        if (classification.InvalidEntries.Count == 0)
+        {
+            // Clear the marker so a later return to an earlier invalid
+            // configuration is logged again.
+            Volatile.Write(ref _lastLoggedInvalidConfiguration, null);
+            return;
+        }
+
+        // Options can change at runtime through IOptionsMonitor. Log once per
+        // distinct configured list, not once per request.
+        var configurationKey = string.Join('\n', (configuredUrls ?? [])
+            .Select(url => url?.Trim())
+            .Where(url => !string.IsNullOrWhiteSpace(url)));
+        if (string.Equals(Volatile.Read(ref _lastLoggedInvalidConfiguration), configurationKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        lock (_invalidLogLock)
+        {
+            if (string.Equals(_lastLoggedInvalidConfiguration, configurationKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            var invalidText = string.Join(", ", classification.InvalidEntries);
+            if (classification.ValidEntries.Count == 0)
+            {
+                _logger.LogWarning(
+                    "webClientHandoff.allowedInitiatorUrls contains only entries that cannot be parsed ({InvalidEntries}). " +
+                    "No valid initiator is configured, so WebClientHandoffGuard fails closed and rejects every handoff request.",
+                    invalidText);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "webClientHandoff.allowedInitiatorUrls contains entries that cannot be parsed and were ignored ({InvalidEntries}). " +
+                    "{ValidCount} valid entries remain.",
+                    invalidText,
+                    classification.ValidEntries.Count);
+            }
+
+            Volatile.Write(ref _lastLoggedInvalidConfiguration, configurationKey);
+        }
+    }
+
+    private static InitiatorClassification ClassifyAllowedInitiators(
+        IEnumerable<string>? configuredUrls,
+        string scheme,
+        string host)
+    {
+        var valid = new List<AllowedInitiator>();
+        var invalid = new List<string>();
+        var configuredCount = 0;
+
+        foreach (var configuredUrl in configuredUrls ?? [])
+        {
+            var trimmed = configuredUrl?.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                continue;
+            }
+
+            configuredCount++;
+            var initiator = NormalizeAllowedInitiator(scheme, host, trimmed);
+            if (initiator is null)
+            {
+                invalid.Add(trimmed);
+            }
+            else
+            {
+                valid.Add(initiator);
+            }
+        }
+
+        return new InitiatorClassification(
+            configuredCount,
+            valid,
+            invalid.Distinct(StringComparer.Ordinal).ToArray());
+    }
+
+    private static AllowedInitiator? NormalizeAllowedInitiator(string scheme, string host, string trimmed)
+    {
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) && IsHttpUri(absolute))
+        {
+            return AllowedInitiator.FromUri(absolute);
+        }
+
+        if (trimmed.StartsWith("/", StringComparison.Ordinal))
+        {
+            return Uri.TryCreate($"{scheme}://{host}{trimmed}", UriKind.Absolute, out var relativeToGateway)
+                ? AllowedInitiator.FromUri(relativeToGateway)
+                : null;
+        }
+
+        return Uri.TryCreate($"{scheme}://{trimmed}", UriKind.Absolute, out var hostOnly) && IsHttpUri(hostOnly)
+            ? AllowedInitiator.FromUri(hostOnly)
+            : null;
+    }
+
     private static bool TryMatchHeader(
         StringValues headerValues,
         IReadOnlyList<AllowedInitiator> allowedInitiators,
@@ -85,41 +250,17 @@ public sealed class WebClientHandoffGuard
         return false;
     }
 
-    private static IReadOnlyList<AllowedInitiator> NormalizeAllowedInitiators(
-        HttpRequest request,
-        IEnumerable<string>? configuredUrls)
+    private static string? TryGetSafeInitiator(StringValues headerValues)
     {
-        return (configuredUrls ?? [])
-            .Select(configuredUrl => NormalizeAllowedInitiator(request, configuredUrl))
-            .Where(initiator => initiator is not null)
-            .Select(initiator => initiator!)
-            .Distinct()
-            .ToArray();
-    }
-
-    private static AllowedInitiator? NormalizeAllowedInitiator(HttpRequest request, string? configuredUrl)
-    {
-        var trimmed = configuredUrl?.Trim();
-        if (string.IsNullOrWhiteSpace(trimmed))
+        foreach (var rawValue in headerValues)
         {
-            return null;
+            if (Uri.TryCreate(rawValue, UriKind.Absolute, out var initiator))
+            {
+                return ToSafeInitiatorText(initiator);
+            }
         }
 
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) && IsHttpUri(absolute))
-        {
-            return AllowedInitiator.FromUri(absolute);
-        }
-
-        if (trimmed.StartsWith("/", StringComparison.Ordinal))
-        {
-            return Uri.TryCreate($"{request.Scheme}://{request.Host}{trimmed}", UriKind.Absolute, out var relativeToGateway)
-                ? AllowedInitiator.FromUri(relativeToGateway)
-                : null;
-        }
-
-        return Uri.TryCreate($"{request.Scheme}://{trimmed}", UriKind.Absolute, out var hostOnly) && IsHttpUri(hostOnly)
-            ? AllowedInitiator.FromUri(hostOnly)
-            : null;
+        return null;
     }
 
     private static bool IsAllowedInitiator(Uri initiator, AllowedInitiator allowed, bool includePath)
@@ -165,7 +306,41 @@ public sealed class WebClientHandoffGuard
     {
         return $"{initiator.Scheme}://{initiator.Authority}{initiator.AbsolutePath}";
     }
+
+    private sealed record InitiatorClassification(
+        int ConfiguredEntryCount,
+        IReadOnlyList<AllowedInitiator> ValidEntries,
+        IReadOnlyList<string> InvalidEntries);
 }
+
+/// <summary>
+/// Classification of the configured <c>webClientHandoff.allowedInitiatorUrls</c>
+/// entries as returned by <see cref="WebClientHandoffGuard.GetInitiatorConfigurationStatus"/>.
+/// </summary>
+/// <param name="ValidCount">
+/// Number of non-blank configured entries that parse to an http(s) initiator.
+/// Blank entries are ignored, and duplicate entries are counted per configured
+/// entry. Relative (<c>/path</c>) and host-only (<c>host[:port]</c>) entries
+/// are resolved against an https origin, the same way <see cref="WebClientHandoffGuard.Validate"/>
+/// resolves them for a real http(s) request.
+/// </param>
+/// <param name="InvalidEntries">
+/// Trimmed configured entry texts that cannot be parsed, in configuration order
+/// and without duplicates. Blank entries are not included. Empty when every
+/// non-blank entry is valid or none is configured.
+/// </param>
+/// <param name="FailsClosed">
+/// <see langword="true"/> when at least one non-blank entry is configured and
+/// none parses; <see cref="WebClientHandoffGuard.Validate"/> then rejects every
+/// handoff request and increments <see cref="WebClientHandoffGuard.RejectedCount"/>.
+/// <see langword="false"/> for an intentionally empty list (no entries or only
+/// blank entries, which keeps the legacy fail-open behaviour) and for any
+/// configuration with at least one valid entry.
+/// </param>
+public sealed record InitiatorConfigurationStatus(
+    int ValidCount,
+    IReadOnlyList<string> InvalidEntries,
+    bool FailsClosed);
 
 public sealed record HandoffGuardResult(bool IsAllowed, string? Reason, string? Initiator)
 {
