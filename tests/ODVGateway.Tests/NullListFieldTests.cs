@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -82,9 +83,13 @@ public sealed class NullListFieldTests
         {
             UserId = "u1",
             SessionId = "s1",
-            AspxAuth = "auth",
-            CaseIds = null!
+            AspxAuth = "auth"
         };
+        SetBackingFieldToNull(sessionData, "_caseIds");
+
+        // The bypass must really expose null to the consumer; if this fails,
+        // the test no longer reaches SessionKeyFactory's null handling.
+        Assert.Null(sessionData.CaseIds);
 
         var key = SessionKeyFactory.CreateHandoffLookupKey(sessionData);
 
@@ -98,9 +103,10 @@ public sealed class NullListFieldTests
         {
             UserId = "u1",
             SessionId = "s1",
-            AspxAuth = "auth",
-            PortableDocuments = null!
+            AspxAuth = "auth"
         };
+        SetBackingFieldToNull(prep, "_portableDocuments");
+        Assert.Null(prep.PortableDocuments);
 
         var key = SessionKeyFactory.CreateHandoffLookupKey(prep);
 
@@ -112,11 +118,14 @@ public sealed class NullListFieldTests
     {
         using var factory = new NullListFieldGatewayFactory(distPath: null);
         var store = factory.Services.GetRequiredService<GatewaySessionStore>();
+        var document = new WebClientPortableDocument { DocumentId = "d1" };
+        SetBackingFieldToNull(document, "_fileData");
+        Assert.Null(document.FileData);
         var prep = new WebClientPrepRequest
         {
             UserId = "u1",
             SessionId = "s1",
-            PortableDocuments = [new WebClientPortableDocument { DocumentId = "d1", FileData = null! }]
+            PortableDocuments = [document]
         };
 
         var result = store.Store(prep);
@@ -124,6 +133,14 @@ public sealed class NullListFieldTests
         Assert.True(result.IsStored);
         Assert.NotNull(result.Session);
         Assert.Empty(result.Session!.SourceFiles);
+    }
+
+    private static void SetBackingFieldToNull(object instance, string fieldName)
+    {
+        var field = instance.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        field!.SetValue(instance, null);
+        Assert.Null(field.GetValue(instance));
     }
 
     private static string EncodeBase64Url(string json)
