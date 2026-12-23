@@ -121,7 +121,10 @@ if (startupOptions.ForwardedProxy.Enabled)
 var distResolver = app.Services.GetRequiredService<OpenDocViewerDistResolver>();
 var distPath = distResolver.ResolveDistPath();
 
-LogProductionCompatibilityWarnings(app.Logger, startupOptions);
+LogProductionCompatibilityWarnings(
+    app.Logger,
+    startupOptions,
+    app.Services.GetRequiredService<WebClientHandoffGuard>().GetInitiatorConfigurationStatus());
 
 var correlationLoggerFactory = app.Services.GetRequiredService<ILoggerFactory>();
 
@@ -210,6 +213,7 @@ app.MapGet("/health", (
     IOptionsMonitor<ODVGatewayOptions> options) =>
 {
     var currentOptions = options.CurrentValue;
+    var initiatorStatus = handoffGuard.GetInitiatorConfigurationStatus();
     var resolvedDistPath = resolver.ResolveDistPath();
     var exposeDistPath = currentOptions.ExposeOpenDocViewerDistPathInHealth;
     var distAvailable = !string.IsNullOrWhiteSpace(resolvedDistPath);
@@ -236,8 +240,9 @@ app.MapGet("/health", (
         },
         webClientHandoff = new
         {
-            allowedInitiatorCount = currentOptions.WebClientHandoff.AllowedInitiatorUrls
-                .Count(url => !string.IsNullOrWhiteSpace(url)),
+            allowedInitiatorCount = initiatorStatus.ValidCount,
+            invalidInitiatorCount = initiatorStatus.InvalidEntries.Count,
+            initiatorListFailsClosed = initiatorStatus.FailsClosed,
             currentOptions.WebClientHandoff.AllowMissingInitiatorHeaders,
             rejectedCount = handoffGuard.RejectedCount
         },
@@ -1758,7 +1763,10 @@ static bool TryResolveSessionSource(
     return true;
 }
 
-static void LogProductionCompatibilityWarnings(ILogger logger, ODVGatewayOptions options)
+static void LogProductionCompatibilityWarnings(
+    ILogger logger,
+    ODVGatewayOptions options,
+    InitiatorConfigurationStatus initiatorStatus)
 {
     if (options.GetUseBundleUrlHandoffWarning() is { } bundleUrlHandoffWarning)
     {
@@ -1772,12 +1780,45 @@ static void LogProductionCompatibilityWarnings(ILogger logger, ODVGatewayOptions
             "This is a development/compatibility setting and should be disabled in production.");
     }
 
-    if (options.WebClientHandoff.AllowedInitiatorUrls.Length == 0 ||
-        options.WebClientHandoff.AllowedInitiatorUrls.All(string.IsNullOrWhiteSpace))
+    if (InitiatorConfigurationWarnings.Build(initiatorStatus) is { } initiatorWarning)
     {
-        logger.LogWarning(
-            "ODVGateway is configured with an empty webClientHandoff.allowedInitiatorUrls list. " +
-            "This is a development/compatibility setting and should be locked down in production.");
+        logger.LogWarning("{InitiatorWarning}", initiatorWarning);
+    }
+}
+
+internal static class InitiatorConfigurationWarnings
+{
+    /// <summary>
+    /// Builds the startup warning for the configured
+    /// <c>webClientHandoff.allowedInitiatorUrls</c> list, or null when every
+    /// configured entry is valid. Mirrors the rule <see cref="WebClientHandoffGuard"/>
+    /// enforces per request: an all-invalid list fails closed and refuses every
+    /// handoff, a mixed list ignores the invalid entries, and an intentionally
+    /// empty list keeps the legacy fail-open behaviour.
+    /// </summary>
+    public static string? Build(InitiatorConfigurationStatus status)
+    {
+        if (status.FailsClosed)
+        {
+            return "ODVGateway webClientHandoff.allowedInitiatorUrls contains only entries that cannot be " +
+                $"parsed ({string.Join(", ", status.InvalidEntries)}). No valid initiator is configured, " +
+                "so WebClientHandoffGuard fails closed and every handoff request will be refused.";
+        }
+
+        if (status.InvalidEntries.Count > 0)
+        {
+            return "ODVGateway webClientHandoff.allowedInitiatorUrls contains entries that cannot be parsed " +
+                $"and were ignored ({string.Join(", ", status.InvalidEntries)}). " +
+                $"{status.ValidCount} valid entries remain.";
+        }
+
+        if (status.ValidCount == 0)
+        {
+            return "ODVGateway is configured with an empty webClientHandoff.allowedInitiatorUrls list. " +
+                "This is a development/compatibility setting and should be locked down in production.";
+        }
+
+        return null;
     }
 }
 
