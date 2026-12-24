@@ -47,8 +47,10 @@ public sealed class WebClientHandoffGuard
     /// same holds for an entry that names a URI scheme (RFC 3986: a letter
     /// followed by letters, digits, <c>+</c>, <c>-</c> or <c>.</c>) with a
     /// single slash or none (for example <c>https:/x.se</c> or
-    /// <c>ftp:/x.se</c>), unless the character after the <c>:</c> is a digit
-    /// (a <c>host:port</c> entry such as <c>host:8080</c>).
+    /// <c>ftp:/x.se</c>), and for <c>http</c>/<c>https</c> followed by a port
+    /// digit (for example <c>http:80</c> or <c>https:443</c>). Any other name
+    /// followed by a digit (a <c>host:port</c> entry such as
+    /// <c>host:8080</c>) keeps the host-only fallback.
     /// </remarks>
     public InitiatorConfigurationStatus GetInitiatorConfigurationStatus()
     {
@@ -243,11 +245,12 @@ public sealed class WebClientHandoffGuard
         // "https:/x.se" or "ftp:/x.se") names a URI scheme but is not an
         // absolute URL. It must not fall through to the host-only branch,
         // where "https://https:/x.se" parses with host "https" and silently
-        // counts as valid. Host:port entries such as "host:8080" name no
-        // scheme (the character after the ":" is a port digit), so they keep
-        // the host-only fallback (a literal host named "http"/"https" with a
-        // port is rejected instead: that spelling is indistinguishable from a
-        // mistyped absolute URL).
+        // counts as valid. The same holds for "http"/"https" followed by a
+        // port digit ("http:80", "https:443"): that spelling is
+        // indistinguishable from a mistyped absolute URL, and the host-only
+        // fallback would parse it with host "https". Any other name followed
+        // by a digit ("host:8080") is a host:port entry and keeps the
+        // host-only fallback.
         if (IsSchemePrefixedEntry(trimmed))
         {
             return null;
@@ -268,8 +271,18 @@ public sealed class WebClientHandoffGuard
             return false;
         }
 
-        // A "host:port" entry names no scheme: the character after the ":"
-        // is a port digit, so it keeps the host-only fallback.
+        // "http"/"https" before the first ":" is always a mistyped absolute
+        // URL, even when a port digit follows ("http:80", "https:443"): as a
+        // host-only entry "https://https:443" parses with host "https" and
+        // silently counts as valid, while no real sender can match it.
+        if ((colon == 4 && trimmed.StartsWith("http:", StringComparison.OrdinalIgnoreCase)) ||
+            (colon == 5 && trimmed.StartsWith("https:", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        // Any other name followed by a digit ("host:8080") is a "host:port"
+        // entry and keeps the host-only fallback.
         return colon + 1 >= trimmed.Length || !char.IsAsciiDigit(trimmed[colon + 1]);
     }
 
@@ -415,7 +428,9 @@ public sealed class WebClientHandoffGuard
 /// http(s) request. An entry containing <c>://</c> must parse as an absolute
 /// http(s) URI and never falls back to host-only resolution, as must an entry
 /// that names a URI scheme with a single slash or none (for example
-/// <c>https:/x.se</c> or <c>ftp:/x.se</c>); a <c>host:port</c> entry such as
+/// <c>https:/x.se</c> or <c>ftp:/x.se</c>) and an entry naming
+/// <c>http</c>/<c>https</c> with a port digit (for example <c>http:80</c> or
+/// <c>https:443</c>); any other <c>host:port</c> entry such as
 /// <c>host:8080</c> is not scheme-prefixed and keeps the host-only fallback.
 /// </param>
 /// <param name="InvalidEntries">

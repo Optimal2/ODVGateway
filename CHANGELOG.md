@@ -128,6 +128,7 @@ for its `0.1.x` release line.
   (including with a path, for example `host:8080/path`), bracketed IPv6 entries such as
   `[::1]:8443`, bare host names, `/path` entries, valid absolute URLs and the intentionally
   empty list are unchanged.
+- `webClientHandoff.allowedInitiatorUrls` entries naming `http`/`https` with a port digit (for example `http:80`, `https:443`, `HTTP:80` or `http:80/x`) are invalid instead of counting as valid through the host-only branch; any other `host:port` entry stays valid.
 
 ## [0.1.46] - 2026-12-01
 

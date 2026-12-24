@@ -159,9 +159,10 @@ handoff and source-access configuration:
   host-only fallback never applies to them. Entries naming a URI scheme
   (a letter followed by letters, digits, `+`, `-` or `.`) with
   a single slash or none (for example `https:/x.se` or `ftp:/x.se`) are
-  likewise invalid; the host-only fallback applies only to entries that name
-  no scheme, so `host:port` entries such as `host:8080` stay valid (the
-  character after the `:` is a port digit). If every configured entry is
+  likewise invalid, as are entries naming `http`/`https` with a port digit
+  (for example `http:80` or `https:443`); the host-only fallback applies only
+  to other names followed by a digit, so `host:port` entries such as
+  `host:8080` stay valid. If every configured entry is
   unparseable the guard fails closed and refuses every handoff instead of
   accepting all initiators.
   Startup logs a warning naming the invalid entries and says every handoff will

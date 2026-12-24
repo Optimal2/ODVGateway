@@ -228,6 +228,10 @@ public sealed class WebClientHandoffGuardTests
     [InlineData("FILE:/x.se")]
     [InlineData("mailto:/x.se")]
     [InlineData("foo:/x.se")]
+    [InlineData("https:443")]
+    [InlineData("HTTPS:8443")]
+    [InlineData("http:80")]
+    [InlineData("http:80/x")]
     public void Validate_SingleSlashSchemeEntry_IsInvalidAndFailsClosed(string invalidEntry)
     {
         var logger = new ListLogger<WebClientHandoffGuard>();

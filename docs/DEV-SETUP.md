@@ -83,7 +83,8 @@ ODVGateway/
   initiator entries: an entry containing `://` counts only when it parses
   as an absolute http(s) URL with a plausible host, as must an entry naming
   a URI scheme with a single slash or none (for example `https:/x.se` or
-  `ftp:/x.se` is invalid). `invalidInitiatorCount`
+  `ftp:/x.se` is invalid), as are entries naming `http`/`https` with a port
+  digit (for example `http:80` or `https:443`). `invalidInitiatorCount`
   and `initiatorListFailsClosed` show unparseable entries and an allowlist
   that refuses every handoff. Entry texts are not reported.
 - `GET /` should render the OpenDocViewer viewer page (when the dev
