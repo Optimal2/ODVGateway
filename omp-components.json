@@ -1,11 +1,11 @@
 {
   "manifestVersion": 1,
   "repositoryKey": "odvgateway",
-  "repositoryVersion": "0.1.105",
+  "repositoryVersion": "0.1.106",
   "moduleDefinitions": [
     {
       "moduleKey": "odvgateway",
-      "definitionVersion": "0.1.75",
+      "definitionVersion": "0.1.76",
       "path": "odvgateway.module-definition.json"
     }
   ],
@@ -17,7 +17,7 @@
       "appKey": "odvgateway_webapp",
       "packageType": "web-app",
       "targetName": "odvgateway",
-      "version": "0.1.105",
+      "version": "0.1.106",
       "projectPath": "src/ODVGateway",
       "artifactConfigurationFiles": [
         {
@@ -33,7 +33,7 @@
       ],
       "relativePathTemplate": "odvgateway/web/{version}",
       "packageFileTemplate": "ODVGateway-{version}.zip",
-      "minModuleDefinitionVersion": "0.1.11"
+      "minModuleDefinitionVersion": "0.1.76"
     }
   ]
 }
