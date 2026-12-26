@@ -153,6 +153,42 @@ function Get-ArtifactPackageName {
         [string]$Component.version
 }
 
+function Find-ExistingArtifactPackage {
+    <#
+    .SYNOPSIS
+        The previously built package this run would reuse for a component, or
+        an empty string. The same lookup decides reuse in the build loop and
+        which components a configuration mapping must not target.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][object]$Component,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$ArtifactsRoot
+    )
+
+    $packageName = Get-ArtifactPackageName -Component $Component
+    $existing = @(
+        Join-Path $RepositoryRoot "artifacts\$packageName"
+        Join-Path $RepositoryRoot "artifacts\archive\$packageName"
+        Join-Path $ArtifactsRoot $packageName
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    return [string]$existing
+}
+
+function Assert-ReusedPackageHasNoConfigurationMapping {
+    param(
+        [Parameter(Mandatory = $true)][string]$ComponentKey,
+        [Parameter(Mandatory = $true)][string]$PackagePath,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$ConfigurationMappings
+    )
+
+    # Configuration files are written into a package when it is built. A reused
+    # package is copied unchanged, so a mapping for it would have no effect.
+    if ($ConfigurationMappings.Contains($ComponentKey)) {
+        throw "Artifact configuration was supplied for component '$ComponentKey', but the existing package '$PackagePath' would be reused unchanged, without that configuration. Build the component from its project (-BuildArtifacts), or remove the configuration mapping."
+    }
+}
+
 function Get-SafePathMapSegment {
     param([string]$Value)
 
@@ -817,6 +853,26 @@ foreach ($definition in @($manifest.moduleDefinitions)) {
 }
 
 $configurationMappings = Read-ConfigurationMappings -Mappings $ArtifactConfigurationFile
+
+# A reused package is copied unchanged, so fail before anything is published
+# when a mapping targets a component that would be reused.
+if (-not $BuildArtifacts) {
+    foreach ($component in $selectedComponents) {
+        $componentKeyValue = [string]$component.componentKey
+        if (-not $configurationMappings.Contains($componentKeyValue)) {
+            continue
+        }
+
+        $reusedPackage = Find-ExistingArtifactPackage -Component $component -RepositoryRoot $repositoryRoot -ArtifactsRoot $artifactsRoot
+        if (-not [string]::IsNullOrWhiteSpace($reusedPackage)) {
+            Assert-ReusedPackageHasNoConfigurationMapping `
+                -ComponentKey $componentKeyValue `
+                -PackagePath $reusedPackage `
+                -ConfigurationMappings $configurationMappings
+        }
+    }
+}
+
 $ompRoot = Find-OmpRepositoryRoot -ConfiguredRoot $OmpRepositoryRoot -CurrentRepositoryRoot $repositoryRoot
 $newArtifactPackageScript = Join-Path $ompRoot 'scripts\deployment\new-omp-artifact-package.ps1'
 $buildRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-repository-objects-' + [Guid]::NewGuid().ToString('N'))
@@ -830,13 +886,13 @@ $pathMapRoot = '/_/' + (Get-SafePathMapSegment -Value $repositoryKey)
 try {
     foreach ($component in $selectedComponents) {
         $packageName = Get-ArtifactPackageName -Component $component
-        $existingPackage = @(
-            Join-Path $repositoryRoot "artifacts\$packageName"
-            Join-Path $repositoryRoot "artifacts\archive\$packageName"
-            Join-Path $artifactsRoot $packageName
-        ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        $existingPackage = Find-ExistingArtifactPackage -Component $component -RepositoryRoot $repositoryRoot -ArtifactsRoot $artifactsRoot
 
         if (-not [string]::IsNullOrWhiteSpace($existingPackage) -and -not $BuildArtifacts) {
+            Assert-ReusedPackageHasNoConfigurationMapping `
+                -ComponentKey ([string]$component.componentKey) `
+                -PackagePath $existingPackage `
+                -ConfigurationMappings $configurationMappings
             Copy-Item -LiteralPath $existingPackage -Destination (Join-Path $artifactsRoot $packageName) -Force
             continue
         }
@@ -857,6 +913,10 @@ try {
 
         if ([string]::IsNullOrWhiteSpace($payloadPath)) {
             if (-not [string]::IsNullOrWhiteSpace($existingPackage)) {
+                Assert-ReusedPackageHasNoConfigurationMapping `
+                    -ComponentKey ([string]$component.componentKey) `
+                    -PackagePath $existingPackage `
+                    -ConfigurationMappings $configurationMappings
                 Copy-Item -LiteralPath $existingPackage -Destination (Join-Path $artifactsRoot $packageName) -Force
                 continue
             }

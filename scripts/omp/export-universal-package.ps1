@@ -16,9 +16,13 @@ one universal zip containing:
   widgets/
   widget-data/
 
-Run without a host profile to create a global package. Pass -HostProfilePath or
+Run without a host profile to create a global package. A global package is
+host-agnostic: host-configs/ and config-overlays/ are always excluded (every
+host configuration and config overlay has a hostKey and is per-host by
+definition), and passing -HostConfigurationFile/-ConfigOverlayFile without a
+target host profile fails the build. Pass -HostProfilePath or
 -TargetHostProfile with host-specific config/overlay/widget inputs to create a
-host-specific transport package.
+host-specific transport package; then host objects are included as before.
 
 The optional host profile is JSON. Its supported fields are:
 
@@ -29,6 +33,9 @@ The optional host profile is JSON. Its supported fields are:
   widgetFiles
   widgetDataFiles
   modules
+
+targetHostProfile is required in the profile unless -TargetHostProfile is
+passed; the parameter wins when both are given.
 
 Each file list may contain either strings in the same syntax as the matching
 command-line parameter, or objects with sourcePath/path and optional
@@ -580,9 +587,27 @@ $componentManifest = Get-Content -LiteralPath $componentManifestPath -Raw -Encod
 $repositoryModuleKeys = Get-RepositoryModuleKeys -Manifest $componentManifest
 $resolvedHostProfilePath = ''
 
+# Host-scoping rule: a package without a target host profile is GLOBAL and must
+# be host-agnostic. Host configurations and config overlays always carry a
+# hostKey and are per-host by definition, so they are only included when the
+# caller explicitly targets a host profile.
+$includeHostSpecificObjects = -not [string]::IsNullOrWhiteSpace($TargetHostProfile) `
+    -or -not [string]::IsNullOrWhiteSpace($HostProfilePath)
+
+if (-not $includeHostSpecificObjects `
+        -and ($HostConfigurationFile.Count -gt 0 -or $ConfigOverlayFile.Count -gt 0)) {
+    throw 'Host configuration files and config overlays are host-specific and cannot be included in a global package. Pass -TargetHostProfile (and optionally -HostProfilePath) to build a host-specific package, or remove -HostConfigurationFile/-ConfigOverlayFile.'
+}
+
 if (-not [string]::IsNullOrWhiteSpace($HostProfilePath)) {
     $resolvedHostProfilePath = Resolve-PathFromBase -Path $HostProfilePath -BasePath $repositoryRoot
     Add-HostProfileArguments -Path $resolvedHostProfilePath -ModuleKeys $repositoryModuleKeys
+
+    # A host profile makes the package host-specific, so its target must be
+    # known: without one the package would be named and stamped as global.
+    if ([string]::IsNullOrWhiteSpace($TargetHostProfile)) {
+        throw "The host profile '$resolvedHostProfilePath' has no targetHostProfile. Add it to the profile, or pass -TargetHostProfile, to build a host-specific package."
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($PackageKey)) {

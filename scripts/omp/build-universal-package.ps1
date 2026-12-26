@@ -116,6 +116,22 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($TargetHostProfile)) {
             $targetPart = $TargetHostProfile
         }
+        elseif (-not [string]::IsNullOrWhiteSpace($HostProfilePath)) {
+            # The exporter takes the target from the profile and reports a
+            # missing file or target; here it is only needed for the name.
+            $hostProfileFile = $HostProfilePath
+            if (-not [System.IO.Path]::IsPathRooted($hostProfileFile)) {
+                $hostProfileFile = Join-Path $repositoryRoot $hostProfileFile
+            }
+
+            if (Test-Path -LiteralPath $hostProfileFile -PathType Leaf) {
+                $hostProfile = Get-Content -LiteralPath $hostProfileFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                $targetProperty = $hostProfile.PSObject.Properties['targetHostProfile']
+                if ($null -ne $targetProperty -and -not [string]::IsNullOrWhiteSpace([string]$targetProperty.Value)) {
+                    $targetPart = ([string]$targetProperty.Value).Trim()
+                }
+            }
+        }
 
         New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
         $fileName = '{0}__{1}__{2}.zip' -f (Get-SafeName -Value $PackageKey), (Get-SafeName -Value $targetPart), (Get-SafeName -Value $PackageVersion)
