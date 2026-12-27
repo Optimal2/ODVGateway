@@ -95,10 +95,14 @@ for its `0.1.x` release line.
   host name that resolves to the connection's local endpoint or to an address assigned to this
   machine is accepted under `requireSameHost` with unrestricted host filtering, so deployments
   reached by their normal DNS name keep working without `AllowedHosts`; a name resolving
-  elsewhere is refused. The target port must equal the arrival port (skipped when
-  `forwardedProxy` is enabled), a leading `*.` host-filtering entry matches subdomains on a dot
+  elsewhere is refused. The target port must equal the arrival port (skipped only
+  when the request actually arrived from a `forwardedProxy.knownProxies` address;
+  a direct client on such a deployment keeps the check), a leading `*.` host-filtering entry matches subdomains on a dot
   boundary, and bundle URLs handed only to the browser keep the historical behaviour while every
   server-side fetch and redirect hop re-checks the grounded rule.
+- Host-name grounding resolution is cached in a bounded cache (expired entries
+  are swept and the earliest-expiring entries evicted at the cap); syntactically
+  invalid host names are neither resolved nor cached.
 - `inlineSources.extensions`, `remoteInlineSources.extensions` and the remote cookie-name
   lists no longer repeat entries when a site file lists values the defaults already have.
   The configuration binder appends a configured array to the default array; duplicates are

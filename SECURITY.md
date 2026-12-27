@@ -205,7 +205,9 @@ handoff and source-access configuration:
   `*.` entry matches subdomains on a dot boundary), an IP literal equal to the
   connection's local endpoint, `localhost` on a loopback connection, or a DNS
   name that resolves to this machine. The target port must equal the arrival
-  port (`Connection.LocalPort`), except when `forwardedProxy` is enabled. A
+  port (`Connection.LocalPort`), except when the request actually arrived
+  from a `forwardedProxy.knownProxies` address (a direct client on such a
+  deployment keeps the arrival-port check). A
   request host naming another server is refused before any fetch, as is a
   same-host URL on another port. Fallback URLs handed only to the browser are
   not grounded; every server-side fetch re-checks the grounded rule.

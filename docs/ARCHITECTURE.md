@@ -395,7 +395,8 @@ scheme default), and the request host itself must be grounded server-side:
 it matches a concrete top-level `AllowedHosts` list (a leading `*.` entry
 matches subdomains on a dot boundary) or the connection's local endpoint, or
 it is a DNS name that resolves to this machine. The target port must equal
-the arrival port, except when `forwardedProxy` is enabled. A request Host
+the arrival port, except when the request actually arrived from a
+`forwardedProxy.knownProxies` address. A request Host
 naming another server is refused.
 
 ODVGateway has no runtime dependency on OpenModulePlatform packages. The only
@@ -509,7 +510,8 @@ rests on four mechanisms:
    `AllowedHosts` entry, an IP literal equal to the connection's local
    endpoint, `localhost` on a loopback connection, or a DNS name resolving to
    this machine), and the target port must equal the arrival port except when
-   `forwardedProxy` is enabled. A Host header without a port means
+   the request actually arrived from a `forwardedProxy.knownProxies` address.
+   A Host header without a port means
    the scheme default, so a same-host URL on another port is refused, as is a
    request Host naming another server. Bundle URLs handed only to the browser
    (when the gateway does not proxy) use the historical ungrounded check; the

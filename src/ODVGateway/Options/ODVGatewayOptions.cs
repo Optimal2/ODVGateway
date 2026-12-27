@@ -165,6 +165,23 @@ public sealed class WebClientSourceFallbackOptions
         ForwardedProxyEnabled = enabled;
     }
 
+    /// <summary>
+    /// Snapshot of the <c>forwardedProxy.knownProxies</c> addresses, populated
+    /// at startup together with <see cref="ForwardedProxyEnabled"/>. The
+    /// same-host arrival-port check is skipped only for requests whose
+    /// connection actually arrived from one of these addresses.
+    /// </summary>
+    public string[] ForwardedProxyKnownProxies { get; private set; } = [];
+
+    public void SetForwardedProxy(bool enabled, IEnumerable<string>? knownProxies)
+    {
+        ForwardedProxyEnabled = enabled;
+        ForwardedProxyKnownProxies = (knownProxies ?? [])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .ToArray();
+    }
+
     public bool UseFilePathUrlWhenDirectFileMissing { get; set; } = true;
 
     public bool UseWhenDirectFileMissing { get; set; } = true;

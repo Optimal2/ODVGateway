@@ -308,10 +308,14 @@ public sealed class WebClientFallbackUrlBuilderTests
         context.Connection.LocalIpAddress = IPAddress.Parse("10.9.8.7");
 
         var options = new WebClientSourceFallbackOptions();
-        var result = new WebClientFallbackUrlBuilder()
+        var resolver = new FakeHostResolver(
+            new Dictionary<string, IPAddress[]>(), []);
+        var result = new WebClientFallbackUrlBuilder(resolver)
             .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
 
         Assert.Same(WebClientFallbackUrlResult.None, result);
+        // The injected resolver, not the system DNS resolver, is used.
+        Assert.Contains("other-server", resolver.ResolveCalls);
     }
 
     [Fact]
@@ -472,14 +476,50 @@ public sealed class WebClientFallbackUrlBuilderTests
     }
 
     [Fact]
-    public void Build_ForwardedProxyEnabled_SkipsArrivalPortCheck_F2()
+    public void Build_ForwardedProxyEnabled_FromKnownProxy_SkipsArrivalPortCheck_F2()
     {
         var context = new DefaultHttpContext();
         context.Request.Scheme = "https";
         context.Request.Host = new HostString("gateway.example:8443");
         context.Connection.LocalPort = 5000;
+        context.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.5");
         var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);
-        options.SetForwardedProxyEnabled(true);
+        options.SetForwardedProxy(true, ["10.0.0.5"]);
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+    }
+
+    [Fact]
+    public void Build_ForwardedProxyEnabled_DirectClient_AppliesArrivalPortCheck()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("gateway.example:8443");
+        context.Connection.LocalPort = 5000;
+        context.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.9");
+        var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);
+        options.SetForwardedProxy(true, ["10.0.0.5"]);
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
+    }
+
+    [Fact]
+    public void Build_ForwardedProxy_OriginalRemoteIsKnownProxy_SkipsArrivalPortCheck()
+    {
+        // Forwarded-header processing replaced RemoteIpAddress with the
+        // forwarded client address; the captured original remote address is
+        // the known proxy, so the Host was proxy-supplied.
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("gateway.example:8443");
+        context.Connection.LocalPort = 5000;
+        context.Connection.RemoteIpAddress = IPAddress.Parse("10.0.0.9");
+        context.Items[WebClientFallbackUrlBuilder.OriginalRemoteIpAddressItemKey] =
+            IPAddress.Parse("10.0.0.5");
+        var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);
+        options.SetForwardedProxy(true, ["10.0.0.5"]);
         var result = new WebClientFallbackUrlBuilder()
             .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
         Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
@@ -503,8 +543,13 @@ public sealed class WebClientFallbackUrlBuilderTests
         IReadOnlyDictionary<string, IPAddress[]> resolved,
         IPAddress[] localAddresses) : IWebClientHostAddressResolver
     {
-        public IPAddress[] ResolveHost(string host) =>
-            resolved.TryGetValue(host, out var addresses) ? addresses : [];
+        public List<string> ResolveCalls { get; } = [];
+
+        public IPAddress[] ResolveHost(string host)
+        {
+            ResolveCalls.Add(host);
+            return resolved.TryGetValue(host, out var addresses) ? addresses : [];
+        }
 
         public IPAddress[] GetLocalAddresses() => localAddresses;
     }

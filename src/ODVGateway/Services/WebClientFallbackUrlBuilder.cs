@@ -20,22 +20,63 @@ public interface IWebClientHostAddressResolver
 public sealed class SystemWebClientHostAddressResolver : IWebClientHostAddressResolver
 {
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromSeconds(60);
+
+    // The cache is keyed by caller-supplied host names, so it must stay
+    // bounded: expired entries are swept and then the earliest-expiring
+    // entries are evicted once the cap is reached.
+    internal const int MaxCacheEntries = 2048;
+
     private readonly ConcurrentDictionary<string, (DateTimeOffset ExpiresUtc, IPAddress[] Addresses)> _cache =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _cacheGate = new();
+    private readonly Func<string, IPAddress[]> _resolveAddresses;
+
+    public SystemWebClientHostAddressResolver() : this(null)
+    {
+    }
+
+    internal SystemWebClientHostAddressResolver(Func<string, IPAddress[]>? resolveAddresses)
+    {
+        _resolveAddresses = resolveAddresses ?? (host => Dns.GetHostAddresses(host));
+    }
+
+    internal int CacheEntryCount => _cache.Count;
 
     public IPAddress[] ResolveHost(string host)
     {
+        // Syntactically invalid names are neither resolved nor cached, so
+        // random invalid names cannot trigger a lookup or grow the cache.
+        if (!IsValidHostName(host))
+        {
+            return [];
+        }
+
+        if (IPAddress.TryParse(host, out var ipAddress))
+        {
+            return [ipAddress];
+        }
+
         return GetCached("host:" + host, () =>
         {
             try
             {
-                return Dns.GetHostAddresses(host);
+                return _resolveAddresses(host);
             }
             catch (Exception ex) when (ex is SocketException or ArgumentException)
             {
                 return [];
             }
         });
+    }
+
+    internal static bool IsValidHostName(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host) || host.Length > 253)
+        {
+            return false;
+        }
+
+        return Uri.CheckHostName(host) == UriHostNameType.Dns;
     }
 
     public IPAddress[] GetLocalAddresses()
@@ -75,7 +116,29 @@ public sealed class SystemWebClientHostAddressResolver : IWebClientHostAddressRe
         }
 
         var addresses = load();
-        _cache[key] = (DateTimeOffset.UtcNow.Add(CacheLifetime), addresses);
+        lock (_cacheGate)
+        {
+            if (!_cache.ContainsKey(key) && _cache.Count >= MaxCacheEntries)
+            {
+                var now = DateTimeOffset.UtcNow;
+                foreach (var pair in _cache.Where(pair => pair.Value.ExpiresUtc <= now).ToArray())
+                {
+                    _cache.TryRemove(pair.Key, out _);
+                }
+
+                while (_cache.Count >= MaxCacheEntries)
+                {
+                    var oldest = _cache.MinBy(pair => pair.Value.ExpiresUtc);
+                    if (oldest.Key is null || !_cache.TryRemove(oldest.Key, out _))
+                    {
+                        break;
+                    }
+                }
+            }
+
+            _cache[key] = (DateTimeOffset.UtcNow.Add(CacheLifetime), addresses);
+        }
+
         return addresses;
     }
 }
@@ -95,6 +158,11 @@ public sealed record WebClientFallbackUrlResult(string? Url, WebClientFallbackUr
 public sealed class WebClientFallbackUrlBuilder
 {
     internal static readonly SystemWebClientHostAddressResolver DefaultResolver = new();
+
+    // Set by startup middleware before forwarded-header processing replaces
+    // Connection.RemoteIpAddress with the forwarded client address, so the
+    // arrival-port rule can tell a proxy-supplied Host from a direct one.
+    internal const string OriginalRemoteIpAddressItemKey = "ODVGateway.OriginalRemoteIpAddress";
 
     private readonly IWebClientHostAddressResolver _resolver;
 
@@ -419,13 +487,14 @@ public sealed class WebClientFallbackUrlBuilder
         // The target port must also be the port the request actually arrived
         // on. The shipped hosting models (in-process IIS per web.config and
         // standalone Kestrel) both report the real binding port in
-        // Connection.LocalPort. When forwardedProxy is enabled, a trusted
-        // proxy rewrites Host/scheme but not the connection endpoint, so the
-        // forwarded port cannot be compared with the internal arrival port
-        // and this check is skipped; trust then rests on knownProxies.
+        // Connection.LocalPort. A trusted proxy rewrites Host/scheme but not
+        // the connection endpoint, so for a request that actually arrived
+        // from a known proxy the forwarded port cannot be compared with the
+        // internal arrival port and this check is skipped. A direct client
+        // on the same deployment keeps its raw Host and keeps the check.
         // LocalPort 0 means the transport did not report a port (for example
         // in-memory test servers), so there is nothing to compare against.
-        if (!options.ForwardedProxyEnabled)
+        if (!IsFromKnownProxy(request, options))
         {
             var localPort = request.HttpContext.Connection.LocalPort;
             if (localPort > 0 && absolute.Port != localPort)
@@ -435,6 +504,30 @@ public sealed class WebClientFallbackUrlBuilder
         }
 
         return IsRequestHostGrounded(request, options.HostFilteringAllowedHosts, resolver);
+    }
+
+    private static bool IsFromKnownProxy(
+        HttpRequest request,
+        WebClientSourceFallbackOptions options)
+    {
+        if (!options.ForwardedProxyEnabled)
+        {
+            return false;
+        }
+
+        var remote = request.HttpContext.Items.TryGetValue(OriginalRemoteIpAddressItemKey, out var original) &&
+            original is IPAddress originalAddress
+            ? originalAddress
+            : request.HttpContext.Connection.RemoteIpAddress;
+        if (remote is null)
+        {
+            return false;
+        }
+
+        var normalizedRemote = NormalizeAddress(remote);
+        return options.ForwardedProxyKnownProxies.Any(entry =>
+            IPAddress.TryParse(entry.Trim(), out var proxy) &&
+            NormalizeAddress(proxy).Equals(normalizedRemote));
     }
 
     private static int GetEffectivePort(int? port, string scheme)

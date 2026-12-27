@@ -84,7 +84,8 @@ builder.Services.PostConfigure<ODVGatewayOptions>(options =>
     // sources are included; ConfigurationManager is live.
     options.WebClientSourceFallback.SetHostFilteringAllowedHosts(
         WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts(builder.Configuration["AllowedHosts"]));
-    options.WebClientSourceFallback.SetForwardedProxyEnabled(startupOptions.ForwardedProxy.Enabled);
+    options.WebClientSourceFallback.SetForwardedProxy(
+        startupOptions.ForwardedProxy.Enabled, startupOptions.ForwardedProxy.KnownProxies);
 });
 builder.Services.AddSingleton<ContentTypeMapper>();
 builder.Services.AddSingleton<GatewaySessionStore>();
@@ -125,6 +126,16 @@ var app = builder.Build();
 
 if (startupOptions.ForwardedProxy.Enabled)
 {
+    // Capture the connection's own remote address before forwarded-header
+    // processing replaces it with the forwarded client address, so the
+    // WebClient same-host rule can tell a proxy-supplied Host from a direct
+    // client's raw Host.
+    app.Use(async (context, next) =>
+    {
+        context.Items[WebClientFallbackUrlBuilder.OriginalRemoteIpAddressItemKey] =
+            context.Connection.RemoteIpAddress;
+        await next();
+    });
     app.UseForwardedHeaders(ForwardedProxyConfiguration.CreateOptions(startupOptions.ForwardedProxy));
 }
 
