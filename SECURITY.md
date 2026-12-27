@@ -199,7 +199,12 @@ handoff and source-access configuration:
   Redirects are followed manually, at most 5 hops, and every hop is checked
   against `webClientSourceFallback.requireSameHost` / `allowedHosts` before the
   per-session `Cookie` header is attached; a cross-host redirect is refused
-  (`502` on `/source`, an `ok:false` frame in a source pack)
+  (`502` on `/source`, an `ok:false` frame in a source pack). The same-host
+  rule additionally requires the request host itself to be declared (a concrete
+  top-level `AllowedHosts` entry) or local (an IP literal equal to the
+  connection's local endpoint, or `localhost` on a loopback connection); a
+  request host naming another server is refused before any fetch, as is a
+  same-host URL on another port
 - the `/prep` body limit under IIS in-process follows `maxPrepBodyBytes`
   through `IISServerOptions.MaxRequestBodySize`, matching Kestrel and
   `FormOptions`; bodies above the limit answer `413` instead of an internal

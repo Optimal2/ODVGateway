@@ -1,0 +1,212 @@
+using System.Net;
+using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using ODVGateway.Models;
+using ODVGateway.Options;
+using ODVGateway.Services;
+
+namespace ODVGateway.Tests;
+
+// The request Host header is caller-controlled. Server-side WebClient fetches
+// must not treat it as the gateway's own identity on its own: the host rule
+// additionally requires the request host to be grounded in server-side state
+// (the configured host-filtering list, or the connection's local endpoint).
+public sealed class WebClientHostIdentityTests
+{
+    [Fact]
+    public async Task Source_ForgedHostHeader_ProxyRefusesWithoutFetching()
+    {
+        using var factory = new OpenFilterProxyFactory();
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Host = "127.0.0.2:8080";
+        var session = factory.Services.GetRequiredService<GatewaySessionStore>().Store(new WebClientPrepRequest
+        {
+            UserId = "test-user",
+            SessionId = "test-session",
+            PortableDocuments = [new WebClientPortableDocument
+            {
+                DocumentId = "document-1",
+                FileData = ["file-1|pdf|"]
+            }]
+        }).Session!;
+
+        using var response = await client.GetAsync(
+            $"/source/{Uri.EscapeDataString(session.SessionKey)}/0",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(0, factory.Handler.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(null, new string[0])]
+    [InlineData("", new string[0])]
+    [InlineData("  ", new string[0])]
+    [InlineData("example.com", new[] { "example.com" })]
+    [InlineData("example.com;localhost", new[] { "example.com", "localhost" })]
+    [InlineData(" example.com ; ;localhost ", new[] { "example.com", "localhost" })]
+    [InlineData("*", new[] { "*" })]
+    public void ParseHostFilteringAllowedHosts_SplitsOnSemicolonsAndTrims(
+        string? configuredValue,
+        string[] expected)
+    {
+        Assert.Equal(
+            expected,
+            WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts(configuredValue));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("*", true)]
+    [InlineData(" * ; ", true)]
+    [InlineData("example.com", false)]
+    [InlineData("*,example.com", false)]
+    public void IsHostFilteringUnrestricted_RequiresAConcreteEntry(
+        string? configuredValue,
+        bool expected)
+    {
+        var snapshot = WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts(configuredValue);
+
+        Assert.Equal(expected, WebClientFallbackUrlBuilder.IsHostFilteringUnrestricted(snapshot));
+    }
+
+    [Fact]
+    public void HostIdentityWarning_OpenFilteringWithFallbackEnabled_NamesBothSettings()
+    {
+        var fallback = new WebClientSourceFallbackOptions();
+
+        var warning = WebClientHostIdentityWarnings.Build(fallback, []);
+
+        Assert.NotNull(warning);
+        Assert.Contains("webClientSourceFallback", warning, StringComparison.Ordinal);
+        Assert.Contains("AllowedHosts", warning, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false, true, "")]
+    [InlineData(true, false, "")]
+    public void HostIdentityWarning_FallbackNotEnforcing_ReturnsNull(
+        bool enabled,
+        bool requireSameHost,
+        string allowedHostsValue)
+    {
+        var fallback = new WebClientSourceFallbackOptions
+        {
+            Enabled = enabled,
+            RequireSameHost = requireSameHost
+        };
+
+        Assert.Null(WebClientHostIdentityWarnings.Build(fallback, []));
+    }
+
+    [Fact]
+    public void HostIdentityWarning_AllowedHostConfigured_ReturnsNull()
+    {
+        var fallback = new WebClientSourceFallbackOptions
+        {
+            AllowedHosts = ["webclient.example"]
+        };
+
+        Assert.Null(WebClientHostIdentityWarnings.Build(fallback, []));
+    }
+
+    [Fact]
+    public void HostIdentityWarning_ConcreteHostFiltering_ReturnsNull()
+    {
+        var fallback = new WebClientSourceFallbackOptions();
+
+        Assert.Null(
+            WebClientHostIdentityWarnings.Build(
+                fallback,
+                WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts("example.com")));
+    }
+
+    [Fact]
+    public async Task Health_OpenHostFiltering_ReportsUnrestricted()
+    {
+        using var factory = new OpenFilterProxyFactory();
+        using var client = factory.CreateClient();
+
+        var payload = await GetHealthAsync(client);
+
+        Assert.True(
+            payload["webClientSourceFallback"]!["hostFilteringUnrestricted"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task Health_ConcreteHostFiltering_ReportsRestricted()
+    {
+        using var factory = new ConcreteFilterProxyFactory();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("http://gateway.test")
+        });
+
+        var payload = await GetHealthAsync(client);
+
+        Assert.False(
+            payload["webClientSourceFallback"]!["hostFilteringUnrestricted"]!.GetValue<bool>());
+    }
+
+    private static async Task<JsonObject> GetHealthAsync(HttpClient client)
+    {
+        using var response = await client.GetAsync("/health", TestContext.Current.CancellationToken);
+        return JsonNode.Parse(
+            await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!.AsObject();
+    }
+
+    private sealed class ConcreteFilterProxyFactory : WebApplicationFactory<Program>
+    {
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            builder.UseEnvironment("Test");
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["AllowedHosts"] = "gateway.test",
+                    ["ODVGateway:RequireExplicitOpenDocViewerDistPath"] = "true",
+                    ["ODVGateway:OpenDocViewerDistPath"] = ""
+                }));
+        }
+    }
+
+    private sealed class OpenFilterProxyFactory : WebApplicationFactory<Program>
+    {
+        public StubHandler Handler { get; } = new();
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            builder.UseEnvironment("Test");
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["AllowedHosts"] = "*",
+                    ["ODVGateway:RequireExplicitOpenDocViewerDistPath"] = "true",
+                    ["ODVGateway:OpenDocViewerDistPath"] = "",
+                    ["ODVGateway:WebClientSourceFallback:ProxyThroughGatewayAboveSourceCount"] = "0"
+                }));
+            builder.ConfigureServices(services => services.AddHttpClient("ODVGateway.RemoteInline")
+                .ConfigurePrimaryHttpMessageHandler(() => Handler));
+        }
+    }
+
+    private sealed class StubHandler : HttpMessageHandler
+    {
+        public int RequestCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            RequestCount++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent([1, 2, 3, 4])
+            });
+        }
+    }
+}

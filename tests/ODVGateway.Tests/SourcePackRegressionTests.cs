@@ -77,6 +77,9 @@ public sealed class SourcePackRegressionTests
             MaxSourcePackFrameBytes = 4,
             RemoteInlineSources = new RemoteInlineSourceOptions { RetryCount = 0 }
         };
+        // Ground the request host in the host-filtering list so the fetch
+        // reaches the oversized-payload path instead of the host rule.
+        options.WebClientSourceFallback.SetHostFilteringAllowedHosts(["webclient.example"]);
         var monitor = new StaticOptionsMonitor<ODVGatewayOptions>(options);
         var source = CreateSource(filePath: "");
         var session = CreateSession(source);
@@ -111,6 +114,7 @@ public sealed class SourcePackRegressionTests
     private static HttpRequest CreateRequest(string host)
     {
         var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
         context.Request.Host = new HostString(host);
         return context.Request;
     }

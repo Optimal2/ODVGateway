@@ -1,3 +1,4 @@
+using System.Net;
 using ODVGateway.Models;
 using ODVGateway.Options;
 
@@ -59,15 +60,19 @@ public sealed class WebClientFallbackUrlBuilder
 
         if (url.StartsWith("/", StringComparison.Ordinal))
         {
-            return new WebClientFallbackUrlResult(
-                $"{request.Scheme}://{request.Host}{url}",
-                WebClientFallbackUrlKind.Template);
+            var composed = $"{request.Scheme}://{request.Host}{url}";
+            return Uri.TryCreate(composed, UriKind.Absolute, out var composedUri) &&
+                IsAllowedFallbackUrl(request, composedUri, options)
+                ? new WebClientFallbackUrlResult(composed, WebClientFallbackUrlKind.Template)
+                : WebClientFallbackUrlResult.None;
         }
 
         var basePath = request.PathBase.HasValue ? request.PathBase.Value : string.Empty;
-        return new WebClientFallbackUrlResult(
-            $"{request.Scheme}://{request.Host}{basePath}/{url.TrimStart('/')}",
-            WebClientFallbackUrlKind.Template);
+        var based = $"{request.Scheme}://{request.Host}{basePath}/{url.TrimStart('/')}";
+        return Uri.TryCreate(based, UriKind.Absolute, out var basedUri) &&
+            IsAllowedFallbackUrl(request, basedUri, options)
+            ? new WebClientFallbackUrlResult(based, WebClientFallbackUrlKind.Template)
+            : WebClientFallbackUrlResult.None;
     }
 
     private static string? BuildBrowserUrlFromSourcePath(
@@ -106,12 +111,20 @@ public sealed class WebClientFallbackUrlBuilder
 
         if (raw.StartsWith("/", StringComparison.Ordinal))
         {
-            return $"{request.Scheme}://{request.Host}{raw}";
+            var composed = $"{request.Scheme}://{request.Host}{raw}";
+            return Uri.TryCreate(composed, UriKind.Absolute, out var composedUri) &&
+                IsAllowedFallbackUrl(request, composedUri, options)
+                ? composed
+                : null;
         }
 
         if (LooksLikeLocalFilePath(raw)) return null;
 
-        return $"{request.Scheme}://{request.Host}/{raw.TrimStart('/')}";
+        var based = $"{request.Scheme}://{request.Host}/{raw.TrimStart('/')}";
+        return Uri.TryCreate(based, UriKind.Absolute, out var basedUri) &&
+            IsAllowedFallbackUrl(request, basedUri, options)
+            ? based
+            : null;
     }
 
     /// <summary>
@@ -119,6 +132,12 @@ public sealed class WebClientFallbackUrlBuilder
     /// it for the initial URL and for every redirect hop, and the builder calls
     /// it when it builds a URL, so both paths enforce the same allowedHosts and
     /// requireSameHost rules.
+    /// "Same host" additionally requires the request host itself to be grounded
+    /// in server-side identity: either the configured host-filtering
+    /// "AllowedHosts" list names it (host filtering already constrains real
+    /// request Hosts to that list), or the connection's local endpoint carries
+    /// it. A request Host that matches neither is not trusted for server-side
+    /// fetches, even when the target names that same request Host.
     /// </summary>
     public static bool IsAllowedFallbackUrl(
         HttpRequest request,
@@ -139,7 +158,158 @@ public sealed class WebClientFallbackUrlBuilder
             return true;
         }
 
-        return !options.RequireSameHost || HostMatches(request.Host.ToString(), absolute);
+        return !options.RequireSameHost || IsSameHostTarget(request, absolute, options);
+    }
+
+    /// <summary>
+    /// Parses the ASP.NET Core host-filtering "AllowedHosts" configuration
+    /// value: a semicolon-separated list. Blank entries are dropped; "*"
+    /// entries are kept so callers can tell "accepts any host" apart from a
+    /// concrete list.
+    /// </summary>
+    public static IReadOnlyList<string> ParseHostFilteringAllowedHosts(string? configuredValue)
+    {
+        if (string.IsNullOrWhiteSpace(configuredValue))
+        {
+            return [];
+        }
+
+        return configuredValue
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(entry => !string.IsNullOrWhiteSpace(entry))
+            .ToArray();
+    }
+
+    /// <summary>
+    /// Whether host filtering accepts any host: no concrete entry besides "*".
+    /// </summary>
+    public static bool IsHostFilteringUnrestricted(IEnumerable<string>? snapshot)
+    {
+        if (snapshot is null)
+        {
+            return true;
+        }
+
+        return !snapshot.Any(entry =>
+            !string.IsNullOrWhiteSpace(entry) &&
+            !entry.Trim().Equals("*", StringComparison.Ordinal));
+    }
+
+    private static bool IsSameHostTarget(
+        HttpRequest request,
+        Uri absolute,
+        WebClientSourceFallbackOptions options)
+    {
+        if (!absolute.Scheme.Equals(request.Scheme, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!absolute.Host.Equals(request.Host.Host, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Uri.Port is always the effective port. A Host header without a port
+        // means the scheme default, so an absolute URL to the same host on
+        // another port is refused here instead of passing with a null
+        // configured port.
+        if (absolute.Port != GetEffectivePort(request.Host.Port, request.Scheme))
+        {
+            return false;
+        }
+
+        return IsRequestHostGrounded(request, options.HostFilteringAllowedHosts);
+    }
+
+    private static int GetEffectivePort(int? port, string scheme)
+    {
+        if (port.HasValue)
+        {
+            return port.Value;
+        }
+
+        if (scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            return 80;
+        }
+
+        if (scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return 443;
+        }
+
+        return -1;
+    }
+
+    private static bool IsRequestHostGrounded(HttpRequest request, string[] hostFilteringAllowedHosts)
+    {
+        var requestHost = request.Host.Host;
+        if (!IsHostFilteringUnrestricted(hostFilteringAllowedHosts))
+        {
+            // The operator declared the gateway's host names. Compare by name
+            // only: the arrival port is echoed into same-host targets and is
+            // checked there.
+            return hostFilteringAllowedHosts.Any(entry => HostFilteringEntryMatchesHost(entry, requestHost));
+        }
+
+        var local = request.HttpContext.Connection.LocalIpAddress;
+        if (local is null)
+        {
+            return false;
+        }
+
+        // "localhost" always resolves to the loopback family. It is grounded
+        // only when the connection itself arrived on loopback, so a remote
+        // caller cannot use it to reach loopback services.
+        if (requestHost.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return IPAddress.IsLoopback(local);
+        }
+
+        if (!IPAddress.TryParse(requestHost, out var requestIp))
+        {
+            return false;
+        }
+
+        if (IPAddress.IsLoopback(requestIp))
+        {
+            return IPAddress.IsLoopback(local);
+        }
+
+        return NormalizeAddress(requestIp).Equals(NormalizeAddress(local));
+    }
+
+    private static IPAddress NormalizeAddress(IPAddress address)
+    {
+        return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+    }
+
+    private static bool HostFilteringEntryMatchesHost(string entry, string requestHost)
+    {
+        var normalized = entry.Trim();
+        if (normalized.Length == 0 || normalized.Equals("*", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Only treat the entry as a URI when it carries an explicit http/https
+        // scheme, mirroring HostMatches.
+        if (Uri.TryCreate(normalized, UriKind.Absolute, out var normalizedUri) &&
+            (normalizedUri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+             normalizedUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            return normalizedUri.Host.Equals(requestHost, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Bare "host" and "host:port" entries (including bracketed IPv6) share
+        // one parse through a synthetic http URI.
+        if (Uri.TryCreate("http://" + normalized, UriKind.Absolute, out var prefixedUri))
+        {
+            return prefixedUri.Host.Equals(requestHost, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return normalized.Equals(requestHost, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool HostMatches(string configuredHost, Uri absolute)

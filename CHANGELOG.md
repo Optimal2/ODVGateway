@@ -81,6 +81,16 @@ for its `0.1.x` release line.
 
 ### Fixed
 
+- Server-side WebClient fetch targets are resolved from declared or local host identity:
+  with `webClientSourceFallback.requireSameHost` and no `allowedHosts`, the request host
+  must match a concrete top-level `AllowedHosts` entry or the connection's local endpoint
+  (an IP literal, or `localhost` on a loopback connection); other request hosts are refused
+  before any fetch, and a Host header without a port means the scheme default, so a same-host
+  URL on another port is refused. `allowedHosts` entries (bare host, `host:port` and
+  `http(s)://host[:port]` forms) and `requireSameHost=false` resolve exactly as before.
+  Startup logs a warning when the fallback is enabled with `requireSameHost` and no
+  `allowedHosts` while host filtering accepts any host (`AllowedHosts` missing or `"*"`);
+  `/health` reports `webClientSourceFallback.hostFilteringUnrestricted`.
 - `inlineSources.extensions`, `remoteInlineSources.extensions` and the remote cookie-name
   lists no longer repeat entries when a site file lists values the defaults already have.
   The configuration binder appends a configured array to the default array; duplicates are

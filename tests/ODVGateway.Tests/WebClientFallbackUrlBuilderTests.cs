@@ -1,3 +1,4 @@
+using System.Net;
 using Microsoft.AspNetCore.Http;
 using ODVGateway.Models;
 using ODVGateway.Options;
@@ -11,6 +12,10 @@ public sealed class WebClientFallbackUrlBuilderTests
         Action<WebClientSourceFallbackOptions>? configure = null)
     {
         var options = new WebClientSourceFallbackOptions();
+        // Ground the "gateway.example" request host in the configured
+        // host-filtering list, modelling a deployment that declares its host
+        // names. Tests for ungrounded hosts use their own options without it.
+        options.SetHostFilteringAllowedHosts(["gateway.example"]);
         configure?.Invoke(options);
         return options;
     }
@@ -288,6 +293,119 @@ public sealed class WebClientFallbackUrlBuilderTests
 
         Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
         Assert.Equal("https://webclient.example/view/file-1", result.Url);
+    }
+
+    [Fact]
+    public void Build_RelativeFallback_RequestHostNamesAnotherServer_ReturnsNone()
+    {
+        // The gateway's own endpoint is 10.9.8.7, but the request Host names
+        // another server. With requireSameHost and no allowedHosts, neither
+        // the relative file path nor the relative default template may become
+        // a server-side fetch target.
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("other-server:8080");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.9.8.7");
+
+        var options = new WebClientSourceFallbackOptions();
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+
+        Assert.Same(WebClientFallbackUrlResult.None, result);
+    }
+
+    [Fact]
+    public void Build_RelativeTemplate_GroundedByConnectionLocalEndpoint_ReturnsRequestHostUrl()
+    {
+        // No host-filtering list (open filtering): the IP-literal request
+        // host matches the connection's local endpoint, so the relative
+        // default template resolves exactly as before.
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "http";
+        context.Request.Host = new HostString("10.20.30.40:8080");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.20.30.40");
+
+        var options = new WebClientSourceFallbackOptions
+        {
+            UseFilePathUrlWhenDirectFileMissing = false
+        };
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Equal(
+            "http://10.20.30.40:8080/WebClientODV/DocumentView/GetStream/?ticket=file-1",
+            result.Url);
+    }
+
+    [Fact]
+    public void Build_RelativeTemplate_GroundedByHostFiltering_ReturnsRequestHostUrl()
+    {
+        // The CreateOptions helper grounds "gateway.example" in the
+        // host-filtering list: the same-host deployment keeps resolving its
+        // relative default template unchanged.
+        var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);
+
+        var result = Build(CreateFile(), options);
+
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Equal(
+            "https://gateway.example/WebClientODV/DocumentView/GetStream/?ticket=file-1",
+            result.Url);
+    }
+
+    [Fact]
+    public void Build_RequireSameHostFalse_AbsoluteOtherHost_ReturnsUrl()
+    {
+        var options = CreateOptions(o =>
+        {
+            o.UseFilePathUrlWhenDirectFileMissing = false;
+            o.UrlTemplate = "https://other.example/view/{fileId}";
+            o.RequireSameHost = false;
+        });
+
+        var result = Build(CreateFile(), options);
+
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Equal("https://other.example/view/file-1", result.Url);
+    }
+
+    [Fact]
+    public void Build_BareAllowedHost_AllowsOtherPort()
+    {
+        // Operator-listed hosts stay trusted for any port: allowedHosts
+        // entries keep the historical port leniency, unlike the
+        // request-derived same-host branch.
+        var file = CreateFile(filePath: "https://webclient.example:8443/streams/file-1");
+        var options = CreateOptions(o => o.AllowedHosts = ["webclient.example"]);
+
+        var result = Build(file, options);
+
+        Assert.Equal(WebClientFallbackUrlKind.FilePath, result.Kind);
+        Assert.Equal("https://webclient.example:8443/streams/file-1", result.Url);
+    }
+
+    [Fact]
+    public void Build_AbsoluteTemplate_SameHostOtherPort_ReturnsNone()
+    {
+        // The Host header carries no port, so its effective port is the scheme
+        // default (443). An absolute fallback URL to the same host on another
+        // port must be refused even though the host itself is the gateway's
+        // own endpoint (10.20.30.40).
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("10.20.30.40");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.20.30.40");
+
+        var options = new WebClientSourceFallbackOptions
+        {
+            UseFilePathUrlWhenDirectFileMissing = false,
+            UrlTemplate = "https://10.20.30.40:8443/view/{fileId}"
+        };
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+
+        Assert.Same(WebClientFallbackUrlResult.None, result);
     }
 
     [Fact]

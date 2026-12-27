@@ -76,7 +76,15 @@ builder.Services.Configure<IISServerOptions>(options =>
 
 builder.Services.Configure<ODVGatewayOptions>(
     builder.Configuration.GetSection(ODVGatewayOptions.SectionName));
-builder.Services.PostConfigure<ODVGatewayOptions>(options => options.RemoveDuplicateListEntries());
+builder.Services.PostConfigure<ODVGatewayOptions>(options =>
+{
+    options.RemoveDuplicateListEntries();
+    // Snapshot the host-filtering list for the WebClient same-host rule. Read
+    // here (not above with startupOptions) so host-added configuration
+    // sources are included; ConfigurationManager is live.
+    options.WebClientSourceFallback.SetHostFilteringAllowedHosts(
+        WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts(builder.Configuration["AllowedHosts"]));
+});
 builder.Services.AddSingleton<ContentTypeMapper>();
 builder.Services.AddSingleton<GatewaySessionStore>();
 builder.Services.AddSingleton<DirectSourceFileResolver>();
@@ -124,7 +132,8 @@ var distPath = distResolver.ResolveDistPath();
 LogProductionCompatibilityWarnings(
     app.Logger,
     startupOptions,
-    app.Services.GetRequiredService<WebClientHandoffGuard>().GetInitiatorConfigurationStatus());
+    app.Services.GetRequiredService<WebClientHandoffGuard>().GetInitiatorConfigurationStatus(),
+    WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts(app.Configuration["AllowedHosts"]));
 
 var correlationLoggerFactory = app.Services.GetRequiredService<ILoggerFactory>();
 
@@ -254,7 +263,9 @@ app.MapGet("/health", (
             currentOptions.WebClientSourceFallback.UseWhenDirectFileMissing,
             currentOptions.WebClientSourceFallback.ProxyThroughGateway,
             currentOptions.WebClientSourceFallback.ProxyThroughGatewayAboveSourceCount,
-            currentOptions.WebClientSourceFallback.ProxyMaxConcurrency
+            currentOptions.WebClientSourceFallback.ProxyMaxConcurrency,
+            HostFilteringUnrestricted = WebClientFallbackUrlBuilder.IsHostFilteringUnrestricted(
+                currentOptions.WebClientSourceFallback.HostFilteringAllowedHosts)
         },
         inlineSources = new
         {
@@ -1766,11 +1777,17 @@ static bool TryResolveSessionSource(
 static void LogProductionCompatibilityWarnings(
     ILogger logger,
     ODVGatewayOptions options,
-    InitiatorConfigurationStatus initiatorStatus)
+    InitiatorConfigurationStatus initiatorStatus,
+    IReadOnlyList<string> hostFilteringAllowedHosts)
 {
     if (options.GetUseBundleUrlHandoffWarning() is { } bundleUrlHandoffWarning)
     {
         logger.LogWarning("{BundleUrlHandoffWarning}", bundleUrlHandoffWarning);
+    }
+
+    if (WebClientHostIdentityWarnings.Build(options.WebClientSourceFallback, hostFilteringAllowedHosts) is { } hostIdentityWarning)
+    {
+        logger.LogWarning("{HostIdentityWarning}", hostIdentityWarning);
     }
 
     if (options.WebClientHandoff.AllowMissingInitiatorHeaders)
@@ -1819,6 +1836,46 @@ internal static class InitiatorConfigurationWarnings
         }
 
         return null;
+    }
+}
+
+internal static class WebClientHostIdentityWarnings
+{
+    /// <summary>
+    /// Builds the startup warning for server-side WebClient fetches when the
+    /// request Host is the only same-host evidence: the fallback is enabled
+    /// with requireSameHost and no allowedHosts, while host filtering accepts
+    /// any host. Fetches then additionally require the request host to match
+    /// the gateway's own connection endpoint, so requests addressed to other
+    /// host names are refused. Null when the deployment already declares its
+    /// host names (concrete AllowedHosts or allowedHosts entries) or does not
+    /// enforce the same-host rule.
+    /// </summary>
+    public static string? Build(
+        WebClientSourceFallbackOptions fallback,
+        IReadOnlyList<string> hostFilteringAllowedHosts)
+    {
+        if (!fallback.Enabled || !fallback.RequireSameHost)
+        {
+            return null;
+        }
+
+        if (fallback.AllowedHosts.Any(host => !string.IsNullOrWhiteSpace(host)))
+        {
+            return null;
+        }
+
+        if (!WebClientFallbackUrlBuilder.IsHostFilteringUnrestricted(hostFilteringAllowedHosts))
+        {
+            return null;
+        }
+
+        return "ODVGateway webClientSourceFallback is enabled with requireSameHost and no allowedHosts, " +
+            "while host filtering accepts any host (the AllowedHosts list is missing or \"*\"). " +
+            "Server-side WebClient fetches then additionally require the request host to match the " +
+            "gateway's own connection endpoint, and requests addressed to other host names are refused. " +
+            "Declare the gateway's host names in the ASP.NET Core AllowedHosts list or in " +
+            "webClientSourceFallback.allowedHosts.";
     }
 }
 

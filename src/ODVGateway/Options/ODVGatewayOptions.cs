@@ -134,6 +134,22 @@ public sealed class WebClientSourceFallbackOptions
 
     public string[] AllowedHosts { get; set; } = [];
 
+    /// <summary>
+    /// Snapshot of the ASP.NET Core host-filtering "AllowedHosts" list. It is
+    /// populated at startup from the root "AllowedHosts" configuration value
+    /// and is not bound from the ODVGateway configuration section: setting it
+    /// in appsettings.json has no effect because startup overwrites it.
+    /// </summary>
+    public string[] HostFilteringAllowedHosts { get; private set; } = [];
+
+    public void SetHostFilteringAllowedHosts(IEnumerable<string>? values)
+    {
+        HostFilteringAllowedHosts = (values ?? [])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .ToArray();
+    }
+
     public bool UseFilePathUrlWhenDirectFileMissing { get; set; } = true;
 
     public bool UseWhenDirectFileMissing { get; set; } = true;

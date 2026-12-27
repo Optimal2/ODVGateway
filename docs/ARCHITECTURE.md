@@ -389,7 +389,11 @@ Each frame is capped by `maxSourcePackFrameBytes` (default 64 MiB).
 Protocols: HTTP or HTTPS as terminated by IIS or Kestrel. The gateway opens
 outbound HTTP connections only to fallback URLs, which by default must be on the
 same host as the incoming request (`requireSameHost`) or in
-`webClientSourceFallback.allowedHosts`.
+`webClientSourceFallback.allowedHosts`. Same host means the request host with
+the same scheme and effective port (a Host header without a port means the
+scheme default), and the request host itself must be declared in a concrete
+top-level `AllowedHosts` list or match the connection's local endpoint; a
+request Host naming another server is refused.
 
 ODVGateway has no runtime dependency on OpenModulePlatform packages. The only
 package reference is `NLog.Web.AspNetCore` (`ODVGateway.csproj`).
@@ -443,13 +447,13 @@ Settings that change behaviour most:
 | `webClientSourceFallback.proxyThroughGatewayAboveSourceCount` | `1000` | Below it the browser fetches WebClient URLs itself. |
 | `webClientSourceFallback.proxyMaxConcurrency` | `14` | Shared upstream-fetch cap for `/source` and `/source-pack`. |
 | `forwardedProxy.enabled` / `knownProxies` | `false` / `[]` | Opt-in forwarded scheme, host and remote-IP processing, restricted to exact trusted proxy addresses. |
-| `webClientSourceFallback.requireSameHost` / `allowedHosts` | `true` / `[]` | Which hosts the gateway may call or link. |
+| `webClientSourceFallback.requireSameHost` / `allowedHosts` | `true` / `[]` | Which hosts the gateway may call or link. Same host means the request host with the same scheme and effective port; the request host itself must match a concrete top-level `AllowedHosts` entry or the connection's local endpoint. A startup warning is logged when the fallback is enabled with `requireSameHost` and no `allowedHosts` while host filtering accepts any host; `/health` reports `webClientSourceFallback.hostFilteringUnrestricted`. |
 | `openDocViewerDistPath` / `requireExplicitOpenDocViewerDistPath` | `""` / `false` | Where the viewer comes from; whether probing is allowed. |
 | `sessionTtlMinutes` / `maxConcurrentSessions` | `30` / `50000` | Session lifetime and capacity. |
 | `maxSourcePackFrameBytes` / `maxSourceProxyBytes` | 64 MiB / `0` (follows `maxSourcePackFrameBytes`) | Per-file byte caps. |
 | `contentSecurityPolicy` | `null` | Replaces the default CSP. |
 | `metadataAliases` | `{}` | Copies chosen metadata fields into `metadata` for print templates. |
-| Top-level `AllowedHosts` | `localhost;127.0.0.1` in the sample | ASP.NET Core host filtering. |
+| Top-level `AllowedHosts` | `localhost;127.0.0.1` in the sample | ASP.NET Core host filtering. A concrete list also declares the gateway's host names for the WebClient same-host rule; the OMP artifact configuration omits it, in which case a startup warning points at `allowedHosts` when the fallback is enabled with `requireSameHost`. |
 
 The `inlineSources` and `remoteInlineSources` sections ship with `enabled:
 false`; they are bound and reported by `/health`, but the bundle factory never
@@ -495,8 +499,15 @@ rests on four mechanisms:
    resolve symbolic links or junctions inside a root.
 4. **Outbound host allowlist.** `WebClientFallbackUrlBuilder.IsAllowedFallbackUrl`
    drops absolute fallback URLs on other hosts unless they are in `allowedHosts`
-   (`requireSameHost`, default `true`). Relative URLs always resolve against
-   the incoming request host. The WebClient HTTP client (`ODVGateway.RemoteInline`)
+   (`requireSameHost`, default `true`). Relative URLs are composed from the
+   incoming request host and then checked with the same rule: the target must
+   name the request host with the same scheme and effective port, and the
+   request host itself must be declared (a concrete top-level `AllowedHosts`
+   entry) or local (an IP literal equal to the connection's local endpoint, or
+   `localhost` on a loopback connection). A Host header without a port means
+   the scheme default, so a same-host URL on another port is refused, as is a
+   request Host naming another server. The WebClient HTTP client
+   (`ODVGateway.RemoteInline`)
    uses a `SocketsHttpHandler` with `UseCookies = false` (no shared cookie jar)
    and `AllowAutoRedirect = false`; redirects are followed manually, at most 5
    hops, and every hop is re-checked with the same rule before the per-session
@@ -618,7 +629,7 @@ Known failure modes:
 | `503` status page or `/health` degraded | No readable `index.html` in the dist folder. |
 | Viewer assets `404` after fixing the dist path | Static files are bound to the dist folder found at startup; restart the app. |
 | Startup fails with a `TrustedSourceRoots` message | `trustClientFilePath=true` with empty or relative roots. |
-| `502` on `/source` or `ok:false` frames | File above `maxSourceProxyBytes` / `maxSourcePackFrameBytes`, or a WebClient redirect refused because it left `requireSameHost` / `allowedHosts`, had an invalid location, or exceeded 5 hops. |
+| `502` on `/source` or `ok:false` frames | File above `maxSourceProxyBytes` / `maxSourcePackFrameBytes`, or a WebClient fetch or redirect refused because it left `requireSameHost` / `allowedHosts` (including a request Host that is neither declared nor local, or a same-host URL on another port), had an invalid location, or exceeded 5 hops. |
 | Viewer reads from WebClient directly despite a session | `useBundleUrlHandoff=false` inside a WebClient page (`GetUseBundleUrlHandoffWarning`). |
 | Printing hangs | A second CSP or a policy without `blob:` in `frame-src`/`connect-src` (comment on `DefaultContentSecurityPolicy`). |
 
