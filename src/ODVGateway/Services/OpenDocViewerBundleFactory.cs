@@ -155,8 +155,15 @@ public sealed class OpenDocViewerBundleFactory
         // Source-pack is the single payload transport for gateway sessions. Do not also inline
         // raster bytes in the bootstrap bundle: WebClient tickets can behave as one-use links, and
         // pre-consuming them here makes the subsequent source-pack stream fail validation.
+        // When the gateway will proxy, the URL is fetched server-side and
+        // must pass the grounded rule; the browser only receives the gateway
+        // /source URL. When it will not proxy, the URL is handed only to the
+        // browser, so the browser builder keeps the historical behaviour.
+        var willProxy = WebClientSourceFallbackPolicy.ShouldProxy(options, session.SourceFiles.Count);
         var fallbackResult = !directReadable
-            ? _fallbackUrlBuilder.BuildFallbackUrl(request, sessionKey, file, options.WebClientSourceFallback)
+            ? willProxy
+                ? _fallbackUrlBuilder.BuildFallbackUrl(request, sessionKey, file, options.WebClientSourceFallback)
+                : _fallbackUrlBuilder.BuildBrowserFallbackUrl(request, sessionKey, file, options.WebClientSourceFallback)
             : WebClientFallbackUrlResult.None;
         var fallbackUrl = fallbackResult.Url;
         if (fallbackResult.Kind == WebClientFallbackUrlKind.FilePath)

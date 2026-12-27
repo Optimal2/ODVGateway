@@ -98,6 +98,7 @@ public sealed class SourcePackRegressionTests
             [typeof(ContentTypeMapper)] = new ContentTypeMapper(Microsoft.Extensions.Options.Options.Create(options)),
             [typeof(ODVGatewayOptions)] = options,
             [typeof(IHttpClientFactory)] = new StubHttpClientFactory(new SingleResponseHandler(response)),
+            [typeof(WebClientFallbackUrlBuilder)] = new WebClientFallbackUrlBuilder(),
             [typeof(WebClientSourceProxyLimiter)] = new WebClientSourceProxyLimiter(monitor),
             [typeof(ILogger)] = logger,
             [typeof(CancellationToken)] = CancellationToken.None

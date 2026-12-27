@@ -84,6 +84,7 @@ builder.Services.PostConfigure<ODVGatewayOptions>(options =>
     // sources are included; ConfigurationManager is live.
     options.WebClientSourceFallback.SetHostFilteringAllowedHosts(
         WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts(builder.Configuration["AllowedHosts"]));
+    options.WebClientSourceFallback.SetForwardedProxyEnabled(startupOptions.ForwardedProxy.Enabled);
 });
 builder.Services.AddSingleton<ContentTypeMapper>();
 builder.Services.AddSingleton<GatewaySessionStore>();
@@ -93,6 +94,7 @@ builder.Services.AddSingleton<OpenDocViewerDistResolver>();
 builder.Services.AddSingleton<OpenDocViewerBundleFactory>();
 builder.Services.AddSingleton<OpenDocViewerIndexRenderer>();
 builder.Services.AddSingleton<WebClientSourceProxyLimiter>();
+builder.Services.AddSingleton<IWebClientHostAddressResolver, SystemWebClientHostAddressResolver>();
 builder.Services.AddSingleton<WebClientFallbackUrlBuilder>();
 // The gateway sets the session Cookie header manually per request. Cookies
 // from the upstream must never be stored in a shared CookieContainer, and
@@ -484,6 +486,7 @@ app.MapMethods("/source/{sessionKey}/{fileIndex:int}", ["GET", "HEAD"], async (
             contentTypes,
             options.CurrentValue,
             httpClientFactory,
+            fallbackUrlBuilder,
             logger,
             cancellationToken);
     }
@@ -938,6 +941,7 @@ static async Task<SourcePackPayload> ReadGatewaySourceBytesAsync(
         contentTypes,
         options,
         httpClientFactory,
+        fallbackUrlBuilder,
         logger,
         cancellationToken);
 }
@@ -970,6 +974,7 @@ static async Task<SourcePackPayload> FetchWebClientSourceBytesAsync(
     ContentTypeMapper contentTypes,
     ODVGatewayOptions options,
     IHttpClientFactory httpClientFactory,
+    WebClientFallbackUrlBuilder fallbackUrlBuilder,
     ILogger logger,
     CancellationToken cancellationToken)
 {
@@ -1008,6 +1013,7 @@ static async Task<SourcePackPayload> FetchWebClientSourceBytesAsync(
                 sourceUri,
                 cookieHeader,
                 options,
+                fallbackUrlBuilder,
                 timeout.Token);
             if (fetch.Error is not null)
             {
@@ -1272,6 +1278,7 @@ static async Task<IResult> ProxyWebClientSourceAsync(
     ContentTypeMapper contentTypes,
     ODVGatewayOptions options,
     IHttpClientFactory httpClientFactory,
+    WebClientFallbackUrlBuilder fallbackUrlBuilder,
     ILogger logger,
     CancellationToken cancellationToken)
 {
@@ -1308,6 +1315,7 @@ static async Task<IResult> ProxyWebClientSourceAsync(
                 sourceUri,
                 cookieHeader,
                 options,
+                fallbackUrlBuilder,
                 timeout.Token);
             if (fetch.Error is not null)
             {
@@ -1494,6 +1502,7 @@ static async Task<RemoteSourceFetchResult> SendRemoteSourceFetchAsync(
     Uri sourceUri,
     string? cookieHeader,
     ODVGatewayOptions options,
+    WebClientFallbackUrlBuilder fallbackUrlBuilder,
     CancellationToken cancellationToken)
 {
     const int maxRedirects = 5;
@@ -1501,7 +1510,7 @@ static async Task<RemoteSourceFetchResult> SendRemoteSourceFetchAsync(
     // The builder already applied this rule to the first URL; repeat it here so
     // every hop, including an unusual direct call, meets the same host rule
     // before the per-session Cookie header is attached.
-    if (!WebClientFallbackUrlBuilder.IsAllowedFallbackUrl(
+    if (!fallbackUrlBuilder.IsAllowedForServerFetch(
         incomingRequest,
         sourceUri,
         options.WebClientSourceFallback))
@@ -1551,7 +1560,7 @@ static async Task<RemoteSourceFetchResult> SendRemoteSourceFetchAsync(
         }
 
         if (nextUri is null ||
-            !WebClientFallbackUrlBuilder.IsAllowedFallbackUrl(
+            !fallbackUrlBuilder.IsAllowedForServerFetch(
                 incomingRequest,
                 nextUri,
                 options.WebClientSourceFallback))
@@ -1842,14 +1851,15 @@ internal static class InitiatorConfigurationWarnings
 internal static class WebClientHostIdentityWarnings
 {
     /// <summary>
-    /// Builds the startup warning for server-side WebClient fetches when the
-    /// request Host is the only same-host evidence: the fallback is enabled
-    /// with requireSameHost and no allowedHosts, while host filtering accepts
-    /// any host. Fetches then additionally require the request host to match
-    /// the gateway's own connection endpoint, so requests addressed to other
-    /// host names are refused. Null when the deployment already declares its
-    /// host names (concrete AllowedHosts or allowedHosts entries) or does not
-    /// enforce the same-host rule.
+    /// Builds the startup warning for server-side WebClient fetches when no
+    /// host names are declared: the fallback is enabled with requireSameHost
+    /// and no allowedHosts, while host filtering accepts any host. Fetches
+    /// then require the request host to be grounded server-side - it resolves
+    /// to this machine or matches the connection's local endpoint - and to
+    /// arrive on the port it names, so requests addressed to other hosts are
+    /// refused. Null when the deployment already declares its host names
+    /// (concrete AllowedHosts or allowedHosts entries) or does not enforce
+    /// the same-host rule.
     /// </summary>
     public static string? Build(
         WebClientSourceFallbackOptions fallback,
@@ -1872,10 +1882,10 @@ internal static class WebClientHostIdentityWarnings
 
         return "ODVGateway webClientSourceFallback is enabled with requireSameHost and no allowedHosts, " +
             "while host filtering accepts any host (the AllowedHosts list is missing or \"*\"). " +
-            "Server-side WebClient fetches then additionally require the request host to match the " +
-            "gateway's own connection endpoint, and requests addressed to other host names are refused. " +
-            "Declare the gateway's host names in the ASP.NET Core AllowedHosts list or in " +
-            "webClientSourceFallback.allowedHosts.";
+            "Server-side WebClient fetches then require the request host to resolve to this machine " +
+            "or match the gateway's own connection endpoint and arrival port, and requests addressed " +
+            "to other hosts are refused. Optionally declare the gateway's host names in the ASP.NET " +
+            "Core AllowedHosts list or in webClientSourceFallback.allowedHosts.";
     }
 }
 

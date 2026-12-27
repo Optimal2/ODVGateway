@@ -83,7 +83,7 @@ for its `0.1.x` release line.
 
 - Server-side WebClient fetch targets are resolved from declared or local host identity:
   with `webClientSourceFallback.requireSameHost` and no `allowedHosts`, the request host
-  must match a concrete top-level `AllowedHosts` entry or the connection's local endpoint
+  must be grounded (a concrete top-level `AllowedHosts` entry, the connection's local endpoint, or a DNS name resolving to this machine)
   (an IP literal, or `localhost` on a loopback connection); other request hosts are refused
   before any fetch, and a Host header without a port means the scheme default, so a same-host
   URL on another port is refused. `allowedHosts` entries (bare host, `host:port` and
@@ -91,6 +91,14 @@ for its `0.1.x` release line.
   Startup logs a warning when the fallback is enabled with `requireSameHost` and no
   `allowedHosts` while host filtering accepts any host (`AllowedHosts` missing or `"*"`);
   `/health` reports `webClientSourceFallback.hostFilteringUnrestricted`.
+- Server-side WebClient fetches now ground a DNS request host without declared host names: a
+  host name that resolves to the connection's local endpoint or to an address assigned to this
+  machine is accepted under `requireSameHost` with unrestricted host filtering, so deployments
+  reached by their normal DNS name keep working without `AllowedHosts`; a name resolving
+  elsewhere is refused. The target port must equal the arrival port (skipped when
+  `forwardedProxy` is enabled), a leading `*.` host-filtering entry matches subdomains on a dot
+  boundary, and bundle URLs handed only to the browser keep the historical behaviour while every
+  server-side fetch and redirect hop re-checks the grounded rule.
 - `inlineSources.extensions`, `remoteInlineSources.extensions` and the remote cookie-name
   lists no longer repeat entries when a site file lists values the defaults already have.
   The configuration binder appends a configured array to the default array; duplicates are

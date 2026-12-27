@@ -150,6 +150,21 @@ public sealed class WebClientSourceFallbackOptions
             .ToArray();
     }
 
+    /// <summary>
+    /// Snapshot of whether forwarded-proxy handling is enabled, populated at
+    /// startup like <see cref="HostFilteringAllowedHosts"/>. When enabled, a
+    /// trusted proxy rewrites the request host/scheme but not the connection
+    /// endpoint, so the same-host rule cannot compare the target port with
+    /// the arrival port and skips that comparison. Defaults to false, which
+    /// keeps existing configurations on the arrival-port check.
+    /// </summary>
+    public bool ForwardedProxyEnabled { get; private set; }
+
+    public void SetForwardedProxyEnabled(bool enabled)
+    {
+        ForwardedProxyEnabled = enabled;
+    }
+
     public bool UseFilePathUrlWhenDirectFileMissing { get; set; } = true;
 
     public bool UseWhenDirectFileMissing { get; set; } = true;

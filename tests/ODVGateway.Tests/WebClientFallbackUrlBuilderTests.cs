@@ -409,6 +409,150 @@ public sealed class WebClientFallbackUrlBuilderTests
     }
 
     [Fact]
+    public void Build_RelativeTemplate_DnsHostResolvingToLocalEndpoint_ReturnsUrl_F1()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "http";
+        context.Request.Host = new HostString("odv.example.org");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.0.0.30");
+        context.Connection.LocalPort = 80;
+        var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
+        var builder = new WebClientFallbackUrlBuilder(new FakeHostResolver(
+            new Dictionary<string, IPAddress[]> { ["odv.example.org"] = [IPAddress.Parse("10.0.0.30")] },
+            [IPAddress.Parse("10.0.0.30")]));
+        var result = builder.BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Equal("http://odv.example.org/WebClientODV/DocumentView/GetStream/?ticket=file-1", result.Url);
+    }
+
+    [Fact]
+    public void Build_RelativeTemplate_DnsHostResolvingElsewhere_ReturnsNone_F1()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "http";
+        context.Request.Host = new HostString("odv.example.org");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.0.0.30");
+        context.Connection.LocalPort = 80;
+        var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
+        var builder = new WebClientFallbackUrlBuilder(new FakeHostResolver(
+            new Dictionary<string, IPAddress[]> { ["odv.example.org"] = [IPAddress.Parse("10.9.9.9")] },
+            [IPAddress.Parse("10.0.0.30")]));
+        var result = builder.BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
+    }
+
+    [Fact]
+    public void Build_RelativeTemplate_DnsHostResolvingToInterfaceAddress_ReturnsUrl_F1()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "http";
+        context.Request.Host = new HostString("odv.example.org");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.0.0.30");
+        context.Connection.LocalPort = 80;
+        var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
+        var builder = new WebClientFallbackUrlBuilder(new FakeHostResolver(
+            new Dictionary<string, IPAddress[]> { ["odv.example.org"] = [IPAddress.Parse("10.0.0.31")] },
+            [IPAddress.Parse("10.0.0.31")]));
+        var result = builder.BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+    }
+
+    [Fact]
+    public void Build_HostHeaderPortEqualsArrivalPort_ReturnsUrl_F2()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("gateway.example:443");
+        context.Connection.LocalPort = 443;
+        var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Equal("https://gateway.example:443/WebClientODV/DocumentView/GetStream/?ticket=file-1", result.Url);
+    }
+
+    [Fact]
+    public void Build_ForwardedProxyEnabled_SkipsArrivalPortCheck_F2()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("gateway.example:8443");
+        context.Connection.LocalPort = 5000;
+        var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);
+        options.SetForwardedProxyEnabled(true);
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+    }
+
+    [Fact]
+    public void BuildBrowser_RelativeTemplate_UngroundedHost_ReturnsUrl()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("other-server:8080");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.9.8.7");
+        var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildBrowserFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Equal("https://other-server:8080/WebClientODV/DocumentView/GetStream/?ticket=file-1", result.Url);
+    }
+
+    private sealed class FakeHostResolver(
+        IReadOnlyDictionary<string, IPAddress[]> resolved,
+        IPAddress[] localAddresses) : IWebClientHostAddressResolver
+    {
+        public IPAddress[] ResolveHost(string host) =>
+            resolved.TryGetValue(host, out var addresses) ? addresses : [];
+
+        public IPAddress[] GetLocalAddresses() => localAddresses;
+    }
+
+    [Fact]
+    public void Build_HostHeaderPortDiffersFromArrivalPort_ReturnsNone_F2()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("gateway.example:8080");
+        context.Connection.LocalIpAddress = IPAddress.Parse("10.20.30.40");
+        context.Connection.LocalPort = 443;
+        var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
+    }
+
+    [Fact]
+    public void Build_WildcardHostFiltering_GroundsSubdomain_F3()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("odv.example.org");
+        var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
+        options.SetHostFilteringAllowedHosts(["*.example.org"]);
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+    }
+
+    [Theory]
+    [InlineData("example.org.evil")]
+    [InlineData("evilexample.org")]
+    [InlineData("example.org")]
+    public void Build_WildcardHostFiltering_DoesNotGroundNonSubdomain_F3(string host)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString(host);
+        var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
+        options.SetHostFilteringAllowedHosts(["*.example.org"]);
+        var result = new WebClientFallbackUrlBuilder()
+            .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
+    }
+
+    [Fact]
     public void Build_MissingFileId_ReturnsNone()
     {
         var options = CreateOptions(o => o.UseFilePathUrlWhenDirectFileMissing = false);

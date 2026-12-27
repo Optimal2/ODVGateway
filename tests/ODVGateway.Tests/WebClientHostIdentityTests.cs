@@ -3,6 +3,9 @@ using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using ODVGateway.Models;
 using ODVGateway.Options;
@@ -87,12 +90,11 @@ public sealed class WebClientHostIdentityTests
     }
 
     [Theory]
-    [InlineData(false, true, "")]
-    [InlineData(true, false, "")]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
     public void HostIdentityWarning_FallbackNotEnforcing_ReturnsNull(
         bool enabled,
-        bool requireSameHost,
-        string allowedHostsValue)
+        bool requireSameHost)
     {
         var fallback = new WebClientSourceFallbackOptions
         {
@@ -152,6 +154,56 @@ public sealed class WebClientHostIdentityTests
             payload["webClientSourceFallback"]!["hostFilteringUnrestricted"]!.GetValue<bool>());
     }
 
+    [Fact]
+    public async Task Source_DnsHostGroundedByResolution_ProxySucceeds()
+    {
+        using var factory = new DnsGroundedProxyFactory();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("http://odv.example.org")
+        });
+        var session = StoreSession(factory);
+
+        using var response = await client.GetAsync(
+            $"/source/{Uri.EscapeDataString(session.SessionKey)}/0",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(1, factory.Handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task Source_DnsHostResolvingElsewhere_ProxyRefusesWithoutFetching()
+    {
+        using var factory = new DnsGroundedProxyFactory();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("http://other.example.org")
+        });
+        var session = StoreSession(factory);
+
+        using var response = await client.GetAsync(
+            $"/source/{Uri.EscapeDataString(session.SessionKey)}/0",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(0, factory.Handler.RequestCount);
+    }
+
+    private static GatewaySession StoreSession(WebApplicationFactory<Program> factory)
+    {
+        return factory.Services.GetRequiredService<GatewaySessionStore>().Store(new WebClientPrepRequest
+        {
+            UserId = "test-user",
+            SessionId = "test-session",
+            PortableDocuments = [new WebClientPortableDocument
+            {
+                DocumentId = "document-1",
+                FileData = ["file-1|pdf|"]
+            }]
+        }).Session!;
+    }
+
     private static async Task<JsonObject> GetHealthAsync(HttpClient client)
     {
         using var response = await client.GetAsync("/health", TestContext.Current.CancellationToken);
@@ -192,6 +244,56 @@ public sealed class WebClientHostIdentityTests
             builder.ConfigureServices(services => services.AddHttpClient("ODVGateway.RemoteInline")
                 .ConfigurePrimaryHttpMessageHandler(() => Handler));
         }
+    }
+
+    private sealed class DnsGroundedProxyFactory : WebApplicationFactory<Program>
+    {
+        public StubHandler Handler { get; } = new();
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            builder.UseEnvironment("Test");
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["AllowedHosts"] = "*",
+                    ["ODVGateway:RequireExplicitOpenDocViewerDistPath"] = "true",
+                    ["ODVGateway:OpenDocViewerDistPath"] = "",
+                    ["ODVGateway:WebClientSourceFallback:ProxyThroughGatewayAboveSourceCount"] = "0"
+                }));
+            builder.ConfigureServices(services => services.AddHttpClient("ODVGateway.RemoteInline")
+                .ConfigurePrimaryHttpMessageHandler(() => Handler));
+            builder.ConfigureTestServices(services =>
+            {
+                services.AddSingleton<IWebClientHostAddressResolver>(new FakeHostResolver());
+                services.AddSingleton<IStartupFilter>(new ConnectionStampStartupFilter());
+            });
+        }
+    }
+
+    private sealed class FakeHostResolver : IWebClientHostAddressResolver
+    {
+        public IPAddress[] ResolveHost(string host) => host switch
+        {
+            "odv.example.org" => [IPAddress.Parse("10.0.0.30")],
+            _ => [IPAddress.Parse("10.9.9.9")]
+        };
+
+        public IPAddress[] GetLocalAddresses() => [IPAddress.Parse("10.0.0.30")];
+    }
+
+    private sealed class ConnectionStampStartupFilter : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, nextMiddleware) =>
+            {
+                context.Connection.LocalIpAddress = IPAddress.Parse("10.0.0.30");
+                context.Connection.LocalPort = 80;
+                await nextMiddleware();
+            });
+            next(app);
+        };
     }
 
     private sealed class StubHandler : HttpMessageHandler

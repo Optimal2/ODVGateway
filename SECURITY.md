@@ -200,11 +200,15 @@ handoff and source-access configuration:
   against `webClientSourceFallback.requireSameHost` / `allowedHosts` before the
   per-session `Cookie` header is attached; a cross-host redirect is refused
   (`502` on `/source`, an `ok:false` frame in a source pack). The same-host
-  rule additionally requires the request host itself to be declared (a concrete
-  top-level `AllowedHosts` entry) or local (an IP literal equal to the
-  connection's local endpoint, or `localhost` on a loopback connection); a
+  rule additionally requires the request host itself to be grounded
+  server-side: it matches a concrete top-level `AllowedHosts` entry (a leading
+  `*.` entry matches subdomains on a dot boundary), an IP literal equal to the
+  connection's local endpoint, `localhost` on a loopback connection, or a DNS
+  name that resolves to this machine. The target port must equal the arrival
+  port (`Connection.LocalPort`), except when `forwardedProxy` is enabled. A
   request host naming another server is refused before any fetch, as is a
-  same-host URL on another port
+  same-host URL on another port. Fallback URLs handed only to the browser are
+  not grounded; every server-side fetch re-checks the grounded rule.
 - the `/prep` body limit under IIS in-process follows `maxPrepBodyBytes`
   through `IISServerOptions.MaxRequestBodySize`, matching Kestrel and
   `FormOptions`; bodies above the limit answer `413` instead of an internal
