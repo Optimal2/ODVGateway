@@ -27,7 +27,9 @@ Workspace that contains the OMP-compatible repository folders. Defaults to the
 immediate parent folder of the repository that contains this script.
 
 .PARAMETER RepositoryName
-Optional repository folder names to validate. When omitted, sibling folders are
+Optional repository folder names to validate. Each value must be a plain folder
+name directly below WorkspaceRoot (no path separators, drive syntax, or '..').
+When omitted, sibling folders are
 discovered only when they contain both the manifest and command wrapper paths.
 
 .PARAMETER ManifestRelativePath
@@ -123,9 +125,10 @@ $LineBreakPattern = '\r\n|\n|\r'
 # Whitespace and these cmd.exe metacharacters can change command parsing unless
 # the generated argument is quoted.
 $CmdArgumentNeedsQuotingPattern = '[\s&|<>()^,;=]'
-# Windows cmd.exe accepts at most 8191 characters in a command line. Keep this
-# guard because the wrapper path plus output directory is assembled as one
-# cmd.exe /c command.
+# cmd.exe limits the command text it processes (including expansions) to 8191
+# characters; this is not CreateProcess's lpCommandLine limit. Conservatively
+# cap the complete launch line at that size, including the executable and switches.
+# This preflight cannot predict expansion inside the invoked batch file.
 $MaximumCmdCommandLineLength = 8191
 # 22 bytes is the smallest structurally valid empty ZIP file. OMP universal
 # packages must contain at least the package manifest and object payload, so a
@@ -690,7 +693,7 @@ function Test-IsSubPath {
         $fullPath.StartsWith($fullBasePathWithSeparator, [StringComparison]::OrdinalIgnoreCase)
 }
 
-function ConvertTo-TrimmedDirectoryPath {
+function Trim-TrailingDirectorySeparators {
     param([Parameter(Mandatory = $true)][string]$Path)
 
     # Trim both Windows separator styles so C:\path\ and C:/path/ compare the
@@ -722,7 +725,7 @@ function ConvertTo-ComparablePath {
     # The wrapper validation is Windows-only by design because it launches
     # cmd.exe and taskkill.exe. Use OrdinalIgnoreCase path comparisons to match
     # normal Windows filesystem behavior for local drives and UNC paths.
-    $fullPath = ConvertTo-TrimmedDirectoryPath -Path (Resolve-FullPathSafely -Name $Name -Path $Path)
+    $fullPath = Trim-TrailingDirectorySeparators -Path (Resolve-FullPathSafely -Name $Name -Path $Path)
     return $fullPath.Replace([System.IO.Path]::AltDirectorySeparatorChar, [System.IO.Path]::DirectorySeparatorChar)
 }
 
@@ -734,6 +737,38 @@ function Assert-RepositoryPathUnderWorkspace {
 
     if (-not (Test-IsSubPath -Path $RepositoryPath -BasePath $WorkspaceRootPath)) {
         throw "Repository path must stay within the workspace root. Repository: $RepositoryPath. Workspace: $WorkspaceRootPath"
+    }
+}
+
+function Assert-SafeRepositoryName {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Name)
+
+    # -RepositoryName values are joined directly below the workspace root, so
+    # each value must be a single folder name: no traversal sequences ('..'),
+    # no directory separators or drive/volume syntax, and no characters that
+    # Windows rejects in folder names. This is an early, specific usability
+    # check; Assert-RepositoryPathUnderWorkspace on the resolved path remains
+    # the enforcing containment boundary.
+    $safeName = Get-SafeDiagnosticText -Value $Name
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        throw 'RepositoryName must not be empty or whitespace.'
+    }
+
+    if ($Name -eq '.' -or $Name.Contains('..')) {
+        throw "RepositoryName must be a single folder name and must not contain path traversal sequences like '..': '$safeName'"
+    }
+
+    $pathSyntaxCharacters = [char[]]@(
+        [System.IO.Path]::DirectorySeparatorChar,
+        [System.IO.Path]::AltDirectorySeparatorChar,
+        [System.IO.Path]::VolumeSeparatorChar
+    )
+    if ($Name.IndexOfAny($pathSyntaxCharacters) -ge 0) {
+        throw "RepositoryName must be a folder name without directory separators or drive syntax: '$safeName'"
+    }
+
+    if ($Name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        throw "RepositoryName contains characters that are not allowed in folder names: '$safeName'"
     }
 }
 
@@ -816,6 +851,20 @@ function Assert-SafeCmdArgumentText {
     }
 }
 
+function Assert-SafeCmdCommandLineText {
+    # For text that becomes part of the cmd.exe command line. Log paths only go
+    # to the stream redirection, where a caret is harmless.
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Value
+    )
+
+    Assert-SafeCmdArgumentText -Name $Name -Value $Value
+    if ($Value.Contains('^')) {
+        throw "$Name cannot contain carets; cmd.exe keeps them literal within quoted strings and 'call' doubles them: $(Get-SafeDiagnosticText -Value $Value)"
+    }
+}
+
 function ConvertTo-CmdArgument {
     <#
     .SYNOPSIS
@@ -824,11 +873,11 @@ function ConvertTo-CmdArgument {
     .NOTES
     This helper expects raw, unescaped input. Feeding it already cmd-escaped
     text is intentionally unsupported because double escaping can change the
-    literal value received by the child process. cmd.exe treats ^ as its escape
-    character; ^^ emits one literal caret. Carets are escaped before quoting so
-    a literal caret cannot alter parsing of the generated command line, including
-    quoted edge cases. The script invokes cmd.exe without /v:on, so delayed !
-    expansion is not active; AutoRun hooks are disabled later with /d.
+    literal value received by the child process. Carets are rejected: cmd.exe
+    keeps them literal inside double quotes and 'call' doubles them there, so no
+    escaping passes one through unchanged. The script invokes cmd.exe without
+    /v:on, so delayed ! expansion is not active; AutoRun hooks are disabled
+    later with /d.
     #>
     param([Parameter(Mandatory = $true)][string]$Value)
 
@@ -836,16 +885,13 @@ function ConvertTo-CmdArgument {
     # characters that cmd.exe can reinterpret instead of attempting lossy escaping.
     # In particular, double quotes are rejected before quoting; keep that
     # pre-validation if this helper ever gains new callers.
-    Assert-SafeCmdArgumentText -Name 'cmd wrapper argument' -Value $Value
+    Assert-SafeCmdCommandLineText -Name 'cmd wrapper argument' -Value $Value
 
-    # Escape carets for cmd.exe parsing. The quoting pattern includes ^, so a
-    # caret escaped to ^^ is still forced into a quoted argument below.
-    $escaped = $Value.Replace('^', '^^')
-    if ($escaped -notmatch $CmdArgumentNeedsQuotingPattern) {
-        return $escaped
+    if ($Value -notmatch $CmdArgumentNeedsQuotingPattern) {
+        return $Value
     }
 
-    return '"' + $escaped + '"'
+    return '"' + $Value + '"'
 }
 
 function Join-CmdCommandLine {
@@ -858,8 +904,25 @@ function Assert-CmdCommandLineLength {
     param([Parameter(Mandatory = $true)][string]$CommandLine)
 
     if ($CommandLine.Length -gt $MaximumCmdCommandLineLength) {
-        throw "CMD command line is $($CommandLine.Length) characters, which exceeds the Windows cmd.exe limit of $MaximumCmdCommandLineLength characters."
+        throw "CMD launch command line is $($CommandLine.Length) characters, which exceeds the conservative wrapper limit of $MaximumCmdCommandLineLength characters."
     }
+}
+
+function Get-CmdProcessCommandLine {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$ArgumentList
+    )
+
+    # FilePath is already a resolved, unquoted executable path. Start-Process
+    # quotes it even without spaces and joins ArgumentList with single spaces.
+    # Windows PowerShell 5.1 also appends a trailing space after the last item;
+    # PowerShell 7 does not. Count that space, but not the terminating NUL.
+    $commandLine = '"' + $FilePath + '" ' + ($ArgumentList -join ' ')
+    if ($PSVersionTable.PSVersion.Major -le 5) {
+        $commandLine += ' '
+    }
+    return $commandLine
 }
 
 function Resolve-CmdExePath {
@@ -920,7 +983,7 @@ function Assert-CmdExecutablePath {
 
 function Resolve-TaskKillExePath {
     # Branch-specific early returns keep the preferred System32 lookup separate
-    # from the PATH fallback used only when SystemRoot is unavailable.
+    # from the fail-closed behaviour used when SystemRoot is unavailable.
     $systemRoot = $env:SystemRoot
     if (-not [string]::IsNullOrWhiteSpace($systemRoot)) {
         $system32Path = Join-Path $systemRoot 'System32'
@@ -930,10 +993,14 @@ function Resolve-TaskKillExePath {
         }
     }
 
-    # taskkill.exe is not configurable like ComSpec; when SystemRoot lookup is
-    # unavailable, allow normal PATH resolution and surface any launch failure
-    # through Invoke-TaskKillTree diagnostics.
-    return 'taskkill.exe'
+    # Unlike cmd.exe (which has the explicit ComSpec override verified by
+    # Assert-CmdExecutablePath), taskkill.exe has no configurable full path, so
+    # the only trustworthy resolution is SystemRoot\System32\taskkill.exe. When
+    # that is unavailable there is no verified fallback: resolving the bare name
+    # 'taskkill.exe' through PATH would let a different executable earlier on
+    # PATH receive the process-kill switches. Fail closed instead; the caller's
+    # catch records the exception and falls through to direct Process.Kill().
+    throw 'Could not resolve the system taskkill.exe. The SystemRoot\System32\taskkill.exe path was unavailable, and PATH resolution is deliberately not used because it cannot verify the genuine system executable.'
 }
 
 function Get-ProcessExitCodeOrNull {
@@ -1138,24 +1205,26 @@ function Invoke-TaskKillTree {
 
     $processIdArgument = ConvertTo-TaskKillProcessIdArgument -ProcessId $ProcessId
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = Resolve-TaskKillExePath
     # Required for redirected stdout/stderr streams below.
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
-    # ProcessStartInfo.ArgumentList does not exist on .NET Framework 4.8, so under
-    # Windows PowerShell 5.1 adding to it throws before taskkill.exe ever
-    # starts, the catch below returns the execution-exception sentinel and only the
-    # wrapper cmd.exe gets killed directly (the process tree survives). The switches
-    # are constants and the PID is validated integer text, so a plain space-join is a
-    # correctly formed command line on every supported host, in the same order as the
-    # diagnostic command text.
+    # ProcessStartInfo.ArgumentList (the .NET Core collection) does not exist on
+    # .NET Framework 4.8, so under Windows PowerShell 5.1 the code must assign
+    # the string property $startInfo.Arguments below instead of adding to
+    # ArgumentList; trying to use ArgumentList would throw before taskkill.exe
+    # ever starts, the catch below returns the execution-exception sentinel and
+    # only the wrapper cmd.exe gets killed directly (the process tree survives).
+    # The switches are constants and the PID is validated integer text, so a
+    # plain space-join is a correctly formed command line on every supported
+    # host, in the same order as the diagnostic command text.
     $taskKillArguments = @($TaskKillProcessIdSwitch, $processIdArgument, $TaskKillTerminateTreeSwitch, $TaskKillForceSwitch)
     $startInfo.Arguments = $taskKillArguments -join ' '
 
     $taskKillProcess = $null
     try {
+        $startInfo.FileName = Resolve-TaskKillExePath
         $taskKillProcess = [System.Diagnostics.Process]::Start($startInfo)
         if ($null -eq $taskKillProcess) {
             throw 'Process.Start returned null.'
@@ -1405,22 +1474,17 @@ function Get-TaskKillDiagnosticCommand {
     return "taskkill $TaskKillForceSwitch $TaskKillProcessIdSwitch $processIdText $TaskKillTerminateTreeSwitch"
 }
 
-function Test-ValidProcessIdValue {
-    param([object]$ProcessId)
-
-    # Single definition of "a usable process id": an [int] at or above the
-    # minimum valid process id ($null is not [int], so it fails here too).
-    # Both the display and the sentinel helper rely on this one check.
-    return ($ProcessId -is [int] -and $ProcessId -ge $MinimumValidProcessId)
-}
-
 function Get-ProcessIdDisplayText {
     param(
         [object]$ProcessId,
         [Parameter(Mandatory = $true)][string]$Fallback
     )
 
-    if (Test-ValidProcessIdValue -ProcessId $ProcessId) {
+    if ($null -eq $ProcessId) {
+        return $Fallback
+    }
+
+    if ($ProcessId -is [int] -and $ProcessId -ge $MinimumValidProcessId) {
         return [string]$ProcessId
     }
 
@@ -1430,7 +1494,7 @@ function Get-ProcessIdDisplayText {
 function Get-ProcessIdOrSentinel {
     param([object]$ProcessId)
 
-    if (Test-ValidProcessIdValue -ProcessId $ProcessId) {
+    if ($ProcessId -is [int] -and $ProcessId -ge $MinimumValidProcessId) {
         return $ProcessId
     }
 
@@ -1733,7 +1797,7 @@ if ([string]::IsNullOrWhiteSpace($LogRoot)) {
 
 $outputRootPath = Resolve-FullPathSafely -Name 'output root path' -Path $OutputRoot
 $logRootPath = Resolve-FullPathSafely -Name 'log root path' -Path $LogRoot
-Assert-SafeCmdArgumentText -Name 'OutputRoot' -Value $outputRootPath
+Assert-SafeCmdCommandLineText -Name 'OutputRoot' -Value $outputRootPath
 Assert-SafeCmdArgumentText -Name 'LogRoot' -Value $logRootPath
 New-DirectorySafely -Path $outputRootPath -Description 'output root directory'
 New-DirectorySafely -Path $logRootPath -Description 'log root directory'
@@ -1757,6 +1821,13 @@ $runLogRootPath = New-RunLogDirectory -LogRootPath $logRootPath
 if ($repositoryNames.Count -gt 0) {
     $repositories = @(
         foreach ($name in $repositoryNames) {
+            # Reject path-like names ('..', separators, drive syntax, invalid
+            # characters) before the join so operators get a specific error
+            # early. Security containment is not decided here:
+            # Assert-RepositoryPathUnderWorkspace, applied to the resolved
+            # repository path before validation and again immediately before
+            # process start, is the enforcing workspace boundary.
+            Assert-SafeRepositoryName -Name $name
             $candidate = Join-Path $workspaceRootPath $name
             if (-not (Test-Path -LiteralPath $candidate -PathType Container)) {
                 throw "Repository directory not found: $candidate"
@@ -1798,13 +1869,15 @@ $results = [System.Collections.Generic.List[object]]::new()
 
 foreach ($repository in $repositories) {
     $repositoryPath = Get-RepositoryPath -Repository $repository
-    $repositoryName = Split-Path -Leaf $repositoryPath
+    # Not $repositoryName: variable names are case-insensitive, so that is the
+    # [string[]] script parameter, and a value assigned to it becomes an array.
+    $currentRepositoryName = Split-Path -Leaf $repositoryPath
     $manifestPath = Join-Path $repositoryPath $ManifestRelativePath
     $cmdPath = Join-Path $repositoryPath $CommandWrapperRelativePath
 
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Missing manifest' `
             -ExitCode $null `
             -Package '' `
@@ -1816,7 +1889,7 @@ foreach ($repository in $repositories) {
 
     if (-not (Test-Path -LiteralPath $cmdPath -PathType Leaf)) {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Missing wrapper' `
             -ExitCode $null `
             -Package '' `
@@ -1851,7 +1924,7 @@ foreach ($repository in $repositories) {
         # The file was checked above, but it can still be removed or replaced
         # between Test-Path and manifest metadata/read operations.
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1867,7 +1940,7 @@ foreach ($repository in $repositories) {
             "Check file permissions: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1882,7 +1955,7 @@ foreach ($repository in $repositories) {
             "Shorten the workspace path or enable long-path support where appropriate: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1893,7 +1966,7 @@ foreach ($repository in $repositories) {
     }
     catch [System.IO.InvalidDataException] {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1908,7 +1981,7 @@ foreach ($repository in $repositories) {
             "Verify that the file is not locked, too large for a manifest, corrupted, being replaced, or on an unavailable drive: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1923,7 +1996,7 @@ foreach ($repository in $repositories) {
             "The script rejects manifests larger than $MaximumManifestFileLengthBytes bytes before ReadAllText; verify the file was not replaced between the size check and read operation."
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1938,7 +2011,7 @@ foreach ($repository in $repositories) {
             "Verify that the manifest is valid UTF-8 JSON: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1955,7 +2028,7 @@ foreach ($repository in $repositories) {
             "Also verify that it is not a directory-like reparse target, too large for a manifest, blocked by another process, or affected by path-length limits: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1988,7 +2061,7 @@ foreach ($repository in $repositories) {
         ) -join [Environment]::NewLine
 
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest parse failed' `
             -ExitCode $null `
             -Package '' `
@@ -2004,8 +2077,25 @@ foreach ($repository in $repositories) {
     }
     catch {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest invalid' `
+            -ExitCode $null `
+            -Package '' `
+            -StdoutLog '' `
+            -StderrLog '' `
+            -Detail $_.Exception.Message))
+        continue
+    }
+
+    # A folder name that cmd.exe cannot receive unchanged fails this repository
+    # only. Check it before the package from an earlier run is removed.
+    try {
+        Assert-SafeCmdCommandLineText -Name 'Command wrapper path' -Value $cmdPath
+    }
+    catch {
+        $results.Add((New-ValidationResult `
+            -Repository $currentRepositoryName `
+            -Status 'Unsupported path' `
             -ExitCode $null `
             -Package '' `
             -StdoutLog '' `
@@ -2028,7 +2118,7 @@ foreach ($repository in $repositories) {
 
     # Keep the sanitized name for human-readable logs and the path hash for
     # uniqueness when different workspace roots contain same-named repositories.
-    $safeRepositoryName = Get-SafeFileName -Value $repositoryName
+    $safeRepositoryName = Get-SafeFileName -Value $currentRepositoryName
     $repoPathHash = Get-ShortStableHash -Value $repositoryPath
     $safeName = "$safeRepositoryName-$repoPathHash"
     $stdoutPath = Join-Path $runLogRootPath "$safeName$StdoutLogExtension"
@@ -2041,14 +2131,13 @@ foreach ($repository in $repositories) {
     # This script is a manual/CI validation command, not an importable module.
     # Use the information stream for progress so the success output stream can
     # remain reserved for validation result objects.
-    Write-ValidationProgressMessage "[$repositoryName] Running $commandWrapperDisplayName (timeout: $PerRepositoryTimeoutSeconds seconds)..."
+    Write-ValidationProgressMessage "[$currentRepositoryName] Running $commandWrapperDisplayName (timeout: $PerRepositoryTimeoutSeconds seconds)..."
 
     # --no-pause is a CMD-wrapper flag; the wrapper removes it before invoking
     # the underlying PowerShell script. call ensures the invoked .cmd file
     # returns control to this cmd.exe instance when it is run through /c. The
     # wrapper path and arguments are escaped first, then prefixed with the cmd.exe
     # built-in keyword.
-    Assert-SafeCmdArgumentText -Name 'Command wrapper path' -Value $cmdPath
     # Join-CmdCommandLine validates every argument immediately before quoting,
     # including the immutable output root path.
     $wrapperArguments = @($cmdPath, '--no-pause', '-OutputDirectory', $outputRootPath)
@@ -2056,11 +2145,13 @@ foreach ($repository in $repositories) {
     # 'call' is the cmd.exe built-in keyword, not user input. Only the wrapper
     # path and arguments are escaped and quoted.
     $cmdInvocation = @('call', $joinedWrapperArguments) -join ' '
-    Assert-CmdCommandLineLength -CommandLine $cmdInvocation
     # /d disables cmd.exe AutoRun hooks and /c runs the wrapper then exits.
     $cmdArguments = @('/d', '/c', $cmdInvocation)
+    # Apply our conservative cap to the exact lpCommandLine Start-Process builds,
+    # including executable quotes and the host-specific trailing space.
+    Assert-CmdCommandLineLength -CommandLine (Get-CmdProcessCommandLine -FilePath $cmdExePath -ArgumentList $cmdArguments)
     # Display-only diagnostic text. Do not feed this back into cmd.exe; actual
-    # execution uses ArgumentList above so arguments stay separated. Keep the
+    # execution joins ArgumentList with spaces as measured above. Keep the
     # executable path and argument list as separate labeled fields so paths with
     # spaces are readable without pretending this is a pasteable command line.
     # This joined string is intentionally not shell-safe for all cmd.exe edge
@@ -2089,16 +2180,19 @@ foreach ($repository in $repositories) {
             PassThru = $true
         }
         $process = Start-Process @processParameters
-        # Windows PowerShell 5.1 returns a Process object whose ExitCode stays
-        # $null after the process exits unless its handle was cached while it
-        # was still running. Touch the handle once so the final exit code can
-        # be read; without this every finished run reported 'No exit code'.
-        $null = $process.Handle
+        try {
+            # Windows PowerShell 5.1 reports ExitCode only for a process whose
+            # handle was obtained while the process was still running.
+            $null = $process.Handle
+        }
+        catch {
+            Write-Verbose "Could not cache the process handle; the exit code may be unavailable. Error: $($_.Exception.Message)"
+        }
         $processStartTime = Get-ProcessStartTimeOrNull -Process $process
     }
     catch {
         $startError = $_.Exception.ToString()
-        Write-Warning "[$repositoryName] Failed to start CMD wrapper: $startError"
+        Write-Warning "[$currentRepositoryName] Failed to start CMD wrapper: $startError"
         $startFailureDetail = @(
             "Process start failed. Diagnostic only: $cmdStartDiagnosticText"
             'Stdout/stderr log files may not exist if cmd.exe could not start or if a redirected log path was locked.'
@@ -2106,7 +2200,7 @@ foreach ($repository in $repositories) {
         ) -join [Environment]::NewLine
 
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Start failed' `
             -ExitCode $null `
             -Package $expectedPackagePath `
@@ -2142,20 +2236,20 @@ foreach ($repository in $repositories) {
             # Phase 1: verify the original cmd.exe still exists and is still the
             # same process instance before any termination attempt.
             if ($processExitedAfterTimeout) {
-                Write-Warning "[$repositoryName] Process exited after the timeout was detected; taskkill was not needed."
+                Write-Warning "[$currentRepositoryName] Process exited after the timeout was detected; taskkill was not needed."
             }
             else {
                 $processId = Get-ValidProcessIdOrNull -Process $process
                 $processIdText = Get-ProcessIdDisplayText -ProcessId $processId -Fallback '<unknown>'
-                Write-Warning "[$repositoryName] Timeout reached after $PerRepositoryTimeoutSeconds seconds. Terminating process tree for PID $processIdText."
+                Write-Warning "[$currentRepositoryName] Timeout reached after $PerRepositoryTimeoutSeconds seconds. Terminating process tree for PID $processIdText."
 
                 if ($null -eq $processId) {
-                    Write-Warning "[$repositoryName] Process PID could not be read or was invalid; taskkill was not attempted. Current identity: $(Get-ProcessIdentityDiagnostic -Process $process)."
+                    Write-Warning "[$currentRepositoryName] Process PID could not be read or was invalid; taskkill was not attempted. Current identity: $(Get-ProcessIdentityDiagnostic -Process $process)."
                 }
                 elseif (Test-ExpectedRunningCmdProcess `
                         -Process $process `
                         -ExpectedStartTime $processStartTime `
-                        -RepositoryName $repositoryName `
+                        -RepositoryName $currentRepositoryName `
                         -Phase 'after the timeout was detected' `
                         -ChangedIdentityAction 'taskkill was not attempted.') {
                     $taskKillAttempted = $false
@@ -2171,7 +2265,7 @@ foreach ($repository in $repositories) {
                         if (Test-ExpectedRunningCmdProcess `
                                 -Process $process `
                                 -ExpectedStartTime $processStartTime `
-                                -RepositoryName $repositoryName `
+                                -RepositoryName $currentRepositoryName `
                                 -Phase 'immediately before taskkill' `
                                 -ChangedIdentityAction 'termination was not attempted.') {
                             # This intentionally repeats the earlier process-state
@@ -2198,15 +2292,15 @@ foreach ($repository in $repositories) {
                     }
 
                     if ($taskKillAttempted -and $taskKillExitCode -ne 0) {
-                        Write-TaskKillFailureWarning -RepositoryName $repositoryName -ExitCode $taskKillExitCode -ProcessId $processId -Output @($taskKillOutput)
+                        Write-TaskKillFailureWarning -RepositoryName $currentRepositoryName -ExitCode $taskKillExitCode -ProcessId $processId -Output @($taskKillOutput)
                     }
 
                     $process.Refresh()
                     if ($process.HasExited) {
-                        Write-Verbose "[$repositoryName] Process exited after termination attempt."
+                        Write-Verbose "[$currentRepositoryName] Process exited after termination attempt."
                     }
                     elseif (-not $process.WaitForExit($PostTerminationWaitMilliseconds)) {
-                        Write-Warning "[$repositoryName] Process did not exit within $PostTerminationWaitSeconds seconds after termination attempt; exit code may be unavailable."
+                        Write-Warning "[$currentRepositoryName] Process did not exit within $PostTerminationWaitSeconds seconds after termination attempt; exit code may be unavailable."
                         try {
                             # Phase 3: direct Process.Kill() is only a fallback
                             # for the wrapper cmd.exe itself when taskkill.exe
@@ -2218,7 +2312,7 @@ foreach ($repository in $repositories) {
                             if (Test-ExpectedRunningCmdProcess `
                                     -Process $process `
                                     -ExpectedStartTime $processStartTime `
-                                    -RepositoryName $repositoryName `
+                                    -RepositoryName $currentRepositoryName `
                                     -Phase 'immediately before direct Process.Kill()' `
                                     -ChangedIdentityAction 'termination was not attempted.') {
                                 # The process can still exit between HasExited and
@@ -2226,16 +2320,16 @@ foreach ($repository in $repositories) {
                                 # diagnostic warning instead of a script failure.
                                 $process.Refresh()
                                 if ($process.HasExited) {
-                                    Write-Warning "[$repositoryName] Process exited immediately before direct Process.Kill(); no further termination was needed."
+                                    Write-Warning "[$currentRepositoryName] Process exited immediately before direct Process.Kill(); no further termination was needed."
                                 }
                                 else {
                                     $currentProcessId = Get-ValidProcessIdOrNull -Process $process
                                     $currentProcessIdText = Get-ProcessIdDisplayText -ProcessId $currentProcessId -Fallback $processIdText
-                                    Write-Warning "[$repositoryName] taskkill did not terminate the wrapper process tree; attempting direct Process.Kill() for PID $currentProcessIdText."
+                                    Write-Warning "[$currentRepositoryName] taskkill did not terminate the wrapper process tree; attempting direct Process.Kill() for PID $currentProcessIdText."
                                     $process.Kill()
                                     $process.Refresh()
                                     if ($process.HasExited) {
-                                        Write-Verbose "[$repositoryName] Direct Process.Kill() completed before the follow-up wait."
+                                        Write-Verbose "[$currentRepositoryName] Direct Process.Kill() completed before the follow-up wait."
                                     }
                                 }
                             }
@@ -2245,7 +2339,7 @@ foreach ($repository in $repositories) {
                                 $targetProcessIdOrSentinel = Get-ProcessIdOrSentinel -ProcessId $targetProcessId
                                 $targetProcessIdText = Get-ProcessIdDisplayText -ProcessId $targetProcessId -Fallback $processIdText
                                 $targetDiagnosticCommand = Get-TaskListDiagnosticCommand -ProcessId $targetProcessIdOrSentinel
-                                Write-Warning "[$repositoryName] Process with PID $targetProcessIdText still did not exit after direct Process.Kill(). Use Task Manager or run '$targetDiagnosticCommand' to verify the process tree has terminated before rerunning package validation."
+                                Write-Warning "[$currentRepositoryName] Process with PID $targetProcessIdText still did not exit after direct Process.Kill(). Use Task Manager or run '$targetDiagnosticCommand' to verify the process tree has terminated before rerunning package validation."
                             }
                         }
                         catch {
@@ -2254,14 +2348,14 @@ foreach ($repository in $repositories) {
                             try {
                                 $process.Refresh()
                                 if ($process.HasExited) {
-                                    Write-Warning "[$repositoryName] Direct Process.Kill() raced with natural process exit; no further termination was needed. Failure classification: $killFailureReason Original error: $killError"
+                                    Write-Warning "[$currentRepositoryName] Direct Process.Kill() raced with natural process exit; no further termination was needed. Failure classification: $killFailureReason Original error: $killError"
                                 }
                                 else {
-                                    Write-Warning "[$repositoryName] Direct Process.Kill() after timeout failed while the process still appeared to be running. Failure classification: $killFailureReason Original error: $killError"
+                                    Write-Warning "[$currentRepositoryName] Direct Process.Kill() after timeout failed while the process still appeared to be running. Failure classification: $killFailureReason Original error: $killError"
                                 }
                             }
                             catch {
-                                Write-Warning "[$repositoryName] Direct Process.Kill() after timeout failed and the final process state could not be inspected. Failure classification: $killFailureReason Original error: $killError"
+                                Write-Warning "[$currentRepositoryName] Direct Process.Kill() after timeout failed and the final process state could not be inspected. Failure classification: $killFailureReason Original error: $killError"
                             }
                         }
                     }
@@ -2312,7 +2406,7 @@ foreach ($repository in $repositories) {
         }
 
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status $status `
             -ExitCode $exitCode `
             -Package $expectedPackagePath `
@@ -2322,7 +2416,7 @@ foreach ($repository in $repositories) {
 
         # Keep final per-repository status visible for the same manual/CI
         # progress reason as the "Running ..." message above.
-        Write-ValidationProgressMessage "[$repositoryName] $status"
+        Write-ValidationProgressMessage "[$currentRepositoryName] $status"
     }
     finally {
         if ($null -ne $process) {
@@ -2331,10 +2425,11 @@ foreach ($repository in $repositories) {
     }
 }
 
-$results | Format-Table $ValidationSummaryColumns -AutoSize
+$results | Format-Table $ValidationSummaryColumns -AutoSize | Out-Host
 
 # The table stays compact for CI logs. StdoutLog, StderrLog, and Detail remain
 # on each result object for callers that capture the script output.
+$results
 $hasFailures = $false
 foreach ($result in $results) {
     # Keep this as an explicit loop instead of a pipeline so Windows PowerShell
