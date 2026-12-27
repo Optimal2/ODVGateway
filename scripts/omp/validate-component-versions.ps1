@@ -386,6 +386,108 @@ if ($baseRefAvailable) {
     }
 }
 
+function Get-ProjectPackageReferenceClosure {
+    <#
+    .SYNOPSIS
+    Returns PackageReference ids from a component project and its complete
+    transitive ProjectReference closure. XML or project read failures are
+    validation errors, never an empty dependency answer.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectPath,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Errors,
+        [Parameter(Mandatory = $true)][string]$ComponentKey
+    )
+
+    $rootProject = Resolve-RepositoryPath -Path $ProjectPath -BasePath $RepositoryRoot
+    if (Test-Path -LiteralPath $rootProject -PathType Container) {
+        $rootProjects = @(Get-ChildItem -LiteralPath $rootProject -Filter '*.csproj' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)
+        if ($rootProjects.Count -eq 0) {
+            return ,[string[]]@()
+        }
+        $rootProject = $rootProjects[0].FullName
+    }
+    if (-not (Test-Path -LiteralPath $rootProject -PathType Leaf)) {
+        return ,[string[]]@()
+    }
+
+    $packageIds = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $visitedProjects = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pendingProjects = [System.Collections.Generic.Stack[string]]::new()
+    $pendingProjects.Push([System.IO.Path]::GetFullPath($rootProject))
+
+    while ($pendingProjects.Count -gt 0) {
+        $currentProject = $pendingProjects.Pop()
+        if (-not $visitedProjects.Add($currentProject)) {
+            continue
+        }
+
+        $document = [System.Xml.XmlDocument]::new()
+        try {
+            $document.Load($currentProject)
+        }
+        catch {
+            Add-ValidationError -Errors $Errors -Message "The Directory.Packages.props check for component '$ComponentKey' could not read project '$currentProject': $($_.Exception.Message)"
+            return $null
+        }
+
+        foreach ($packageReference in @($document.SelectNodes('//*[local-name()="PackageReference"]'))) {
+            $packageId = $packageReference.GetAttribute('Include').Trim()
+            if (-not [string]::IsNullOrWhiteSpace($packageId)) {
+                [void]$packageIds.Add($packageId)
+            }
+        }
+
+        $referencedDirectories = @(Get-ProjectReferences -CsprojPath $currentProject | Sort-Object)
+        for ($index = $referencedDirectories.Count - 1; $index -ge 0; $index--) {
+            $referencedProjects = @(Get-ChildItem -LiteralPath $referencedDirectories[$index] -Filter '*.csproj' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)
+            if ($referencedProjects.Count -gt 0) {
+                $pendingProjects.Push($referencedProjects[0].FullName)
+            }
+        }
+    }
+
+    return ,([string[]]$packageIds)
+}
+
+function Get-CentralPackageVersionMap {
+    <#
+    .SYNOPSIS
+    Parses PackageVersion Include/Version pairs. Missing files are empty maps;
+    malformed XML is an error so a dependency change cannot pass silently.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$Errors
+    )
+
+    $versions = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return $versions
+    }
+
+    $document = [System.Xml.XmlDocument]::new()
+    try {
+        $document.LoadXml($Text)
+    }
+    catch {
+        Add-ValidationError -Errors $Errors -Message "Could not parse Directory.Packages.props at $Source for the repository-wide package-version check: $($_.Exception.Message)"
+        return $null
+    }
+
+    foreach ($packageVersion in @($document.SelectNodes('//*[local-name()="PackageVersion"]'))) {
+        $packageId = $packageVersion.GetAttribute('Include').Trim()
+        $version = $packageVersion.GetAttribute('Version').Trim()
+        if (-not [string]::IsNullOrWhiteSpace($packageId) -and -not [string]::IsNullOrWhiteSpace($version)) {
+            $versions[$packageId] = $version
+        }
+    }
+
+    return $versions
+}
+
 # ---------------------------------------------------------------------------
 # Check 7: Shared project cascade version bumps.
 # ---------------------------------------------------------------------------
@@ -423,6 +525,7 @@ if ($null -ne $sharedProjects -and $baseRefAvailable) {
         }
 
         $unbumpedConsumers = [System.Collections.Generic.List[string]]::new()
+        $consumerBumpErrors = [System.Collections.Generic.List[string]]::new()
         foreach ($consumerKey in $consumers) {
             $currentComponent = $null
             foreach ($component in @(Get-OptionalPropertyValue -Object $manifest -Name 'components')) {
@@ -444,14 +547,18 @@ if ($null -ne $sharedProjects -and $baseRefAvailable) {
 
             $currentVersion = [string](Get-OptionalPropertyValue -Object $currentComponent -Name 'version')
 
-            if (-not [string]::IsNullOrWhiteSpace($baseVersion) -and $baseVersion -eq $currentVersion) {
-                $unbumpedConsumers.Add($consumerKey)
+            if (-not [string]::IsNullOrWhiteSpace($baseVersion)) {
+                $versionComparison = Compare-VersionBump -BaseVersion $baseVersion -CurrentVersion $currentVersion -Field "Component '$consumerKey' version"
+                if (-not $versionComparison.IsStrictBump) {
+                    $unbumpedConsumers.Add($consumerKey)
+                    $consumerBumpErrors.Add($versionComparison.ValidationError)
+                }
             }
         }
 
         if ($unbumpedConsumers.Count -gt 0) {
             $consumerList = ($unbumpedConsumers | Sort-Object) -join ', '
-            Add-ValidationError -Errors $errors -Message "Shared project '$projectPath' changed but the following consumers were not bumped: $consumerList. Bump the listed components manually or via the repository's bump-version helper."
+            Add-ValidationError -Errors $errors -Message "Shared project '$projectPath' changed but the following consumers were not strictly bumped: $consumerList. $($consumerBumpErrors -join ' ') Bump the listed components manually or via the repository's bump-version helper."
             $cascadeErrorCount++
         }
         else {
@@ -592,11 +699,14 @@ else {
         }
 
         $manifestBumpPresent = $false
+        $manifestBumpError = ''
         if ([string]::IsNullOrWhiteSpace($baseManifestDefinitionVersion)) {
             $manifestBumpPresent = -not [string]::IsNullOrWhiteSpace($headManifestDefinitionVersion)
         }
         else {
-            $manifestBumpPresent = -not [string]::Equals($baseManifestDefinitionVersion, $headManifestDefinitionVersion, [StringComparison]::Ordinal)
+            $manifestVersionComparison = Compare-VersionBump -BaseVersion $baseManifestDefinitionVersion -CurrentVersion $headManifestDefinitionVersion -Field "Manifest definitionVersion for module '$moduleKey'"
+            $manifestBumpPresent = $manifestVersionComparison.IsStrictBump
+            $manifestBumpError = $manifestVersionComparison.ValidationError
         }
 
         # The HEAD definition was already read and parsed for Check 4; reuse it.
@@ -621,15 +731,19 @@ else {
         }
 
         $definitionBumpPresent = $false
+        $definitionBumpError = ''
         if ([string]::IsNullOrWhiteSpace($baseDefinitionVersion)) {
             $definitionBumpPresent = -not [string]::IsNullOrWhiteSpace($headDefinitionVersion)
         }
         else {
-            $definitionBumpPresent = -not [string]::Equals($baseDefinitionVersion, $headDefinitionVersion, [StringComparison]::Ordinal)
+            $definitionVersionComparison = Compare-VersionBump -BaseVersion $baseDefinitionVersion -CurrentVersion $headDefinitionVersion -Field "Definition version for '$relativeDefinitionPath'"
+            $definitionBumpPresent = $definitionVersionComparison.IsStrictBump
+            $definitionBumpError = $definitionVersionComparison.ValidationError
         }
 
         if (-not $manifestBumpPresent -or -not $definitionBumpPresent) {
-            Add-ValidationError -Errors $errors -Message "SQL '$sqlPath' changed (module '$moduleKey') but definitionVersion was not bumped in omp-components.json and/or the module-definition JSON. Bump definitionVersion and update relevant minModuleDefinitionVersion values."
+            $bumpErrorDetails = @($manifestBumpError, $definitionBumpError) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            Add-ValidationError -Errors $errors -Message "SQL '$sqlPath' changed (module '$moduleKey') but definitionVersion was not strictly bumped in omp-components.json and/or the module-definition JSON. $($bumpErrorDetails -join ' ') Bump definitionVersion and update relevant minModuleDefinitionVersion values."
         }
         else {
             $newDefinitionVersion = $headManifestDefinitionVersion
@@ -734,8 +848,11 @@ else {
         $baseDefinition = ConvertFrom-JsonDocument -Json $baseDefinitionText -Depth $jsonDepth
         $baseDefinitionVersion = [string](Get-OptionalPropertyValue -Object $baseDefinition -Name 'definitionVersion')
 
-        if (-not [string]::IsNullOrWhiteSpace($baseDefinitionVersion) -and [string]::Equals($baseDefinitionVersion, $headDefinitionVersion, [StringComparison]::Ordinal)) {
-            Add-ValidationError -Errors $errors -Message "Module definition '$relativeDefinitionPath' (module '$moduleKey') changed but definitionVersion is still '$headDefinitionVersion'. HostAgent rejects a re-imported definition version with different JSON and silently skips artifacts packaged with it. Bump definitionVersion in both the definition file and omp-components.json."
+        if (-not [string]::IsNullOrWhiteSpace($baseDefinitionVersion)) {
+            $definitionVersionComparison = Compare-VersionBump -BaseVersion $baseDefinitionVersion -CurrentVersion $headDefinitionVersion -Field "Definition version for '$relativeDefinitionPath'"
+            if (-not $definitionVersionComparison.IsStrictBump) {
+                Add-ValidationError -Errors $errors -Message "Module definition '$relativeDefinitionPath' (module '$moduleKey') changed but definitionVersion was not strictly bumped. $($definitionVersionComparison.ValidationError) HostAgent rejects a re-imported definition version with different JSON and silently skips artifacts packaged with it. Bump definitionVersion in both the definition file and omp-components.json."
+            }
         }
     }
 }
@@ -850,9 +967,14 @@ else {
 
         $currentVersion = [string](Get-OptionalPropertyValue -Object $component -Name 'version')
 
-        if (-not [string]::IsNullOrWhiteSpace($baseVersion) -and [string]::Equals($baseVersion, $currentVersion, [StringComparison]::Ordinal)) {
+        $versionComparison = $null
+        if (-not [string]::IsNullOrWhiteSpace($baseVersion)) {
+            $versionComparison = Compare-VersionBump -BaseVersion $baseVersion -CurrentVersion $currentVersion -Field "Component '$componentKey' version"
+        }
+
+        if ($null -ne $versionComparison -and -not $versionComparison.IsStrictBump) {
             $changedRefList = ($changedRefDirs | Sort-Object) -join ', '
-            Add-ValidationError -Errors $errors -Message "Component '$componentKey' references changed project(s) ($changedRefList) since $baseRef but its version was not bumped. Bump the component version."
+            Add-ValidationError -Errors $errors -Message "Component '$componentKey' references changed project(s) ($changedRefList) since $baseRef but its version was not strictly bumped. $($versionComparison.ValidationError) Bump the component version."
             $transitiveErrorCount++
         }
         else {
@@ -880,6 +1002,10 @@ else {
 #   bytes shape the artifact exactly like own source, so this check also
 #   watches every out-of-project Content/None/Compile/EmbeddedResource
 #   include directory that lives inside this repository.
+# - Repository-wide Directory.Build.props/targets, global.json and build/ apply
+#   to every component. Directory.Packages.props is narrower: only changes to
+#   packages in the component's transitive ProjectReference closure require a
+#   bump, so test-only and unrelated package updates remain exempt.
 # ---------------------------------------------------------------------------
 $lockstepCheckCount = 0
 $lockstepErrorCount = 0
@@ -892,6 +1018,39 @@ elseif ($null -eq $baseManifest -or $null -eq $baseComponentsByKey) {
 }
 else {
     $baseRepositoryVersion = [string](Get-OptionalPropertyValue -Object $baseManifest -Name 'repositoryVersion')
+
+    # Directory.Packages.props is repository-wide, but only package ids in a
+    # component's own ProjectReference closure can affect that component.
+    $repositoryBuildInputChanges = @{}
+    foreach ($repositoryBuildInput in @('Directory.Build.props', 'Directory.Build.targets', 'global.json', 'build')) {
+        $repositoryBuildInputChanges[$repositoryBuildInput] = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $repositoryBuildInput -Errors $errors -CheckDescription "The repository-wide build input check (Check 13) for '$repositoryBuildInput'"
+    }
+
+    $centralPackageComparisonReady = $false
+    $baseCentralPackageVersions = $null
+    $headCentralPackageVersions = $null
+    $centralPackageChanges = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path 'Directory.Packages.props' -Errors $errors -CheckDescription 'The repository-wide central package version check (Check 13)'
+    if (-not [string]::IsNullOrWhiteSpace($centralPackageChanges)) {
+        $baseCentralPackageText = Get-GitFileTextAtRef -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path 'Directory.Packages.props' -Errors $errors -CheckDescription 'The repository-wide central package version check (Check 13)'
+        if ($null -ne $baseCentralPackageText) {
+            $headCentralPackageText = ''
+            $headCentralPackagePath = Join-Path $repositoryRoot 'Directory.Packages.props'
+            try {
+                if (Test-Path -LiteralPath $headCentralPackagePath -PathType Leaf) {
+                    $headCentralPackageText = Get-Content -LiteralPath $headCentralPackagePath -Raw -Encoding UTF8
+                }
+            }
+            catch {
+                Add-ValidationError -Errors $errors -Message "Could not read the current Directory.Packages.props for the repository-wide package-version check: $($_.Exception.Message)"
+            }
+
+            if ($null -ne $headCentralPackageText) {
+                $baseCentralPackageVersions = Get-CentralPackageVersionMap -Text $baseCentralPackageText -Source $baseRef -Errors $errors
+                $headCentralPackageVersions = Get-CentralPackageVersionMap -Text $headCentralPackageText -Source 'HEAD/worktree' -Errors $errors
+                $centralPackageComparisonReady = $null -ne $baseCentralPackageVersions -and $null -ne $headCentralPackageVersions
+            }
+        }
+    }
 
     foreach ($component in @($manifest.components)) {
         if ($null -eq $component) {
@@ -915,6 +1074,15 @@ else {
 
         $watchPaths = [System.Collections.Generic.List[string]]::new()
         [void]$watchPaths.Add($diffPath)
+
+        # These inputs can change every .NET publish without touching a project
+        # directory. Directory.Packages.props is compared separately below so
+        # unrelated and test-only package updates do not force component bumps.
+        foreach ($repositoryBuildInput in @('Directory.Build.props', 'Directory.Build.targets', 'global.json', 'build')) {
+            if (-not $watchPaths.Contains($repositoryBuildInput)) {
+                [void]$watchPaths.Add($repositoryBuildInput)
+            }
+        }
 
         # Watch out-of-project payload inputs as well (see the block comment).
         $componentCsproj = $null
@@ -959,18 +1127,45 @@ else {
             }
         }
 
-        $changedFilesText = ''
+        $changedFiles = [System.Collections.Generic.List[string]]::new()
         $changedFilesFailed = $false
         foreach ($watchPath in $watchPaths) {
-            $watchChanges = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $watchPath -Errors $errors -CheckDescription "The LOCKSTEP check (Check 13) for '$componentKey'"
+            $watchChanges = if ($repositoryBuildInputChanges.ContainsKey($watchPath)) {
+                $repositoryBuildInputChanges[$watchPath]
+            }
+            else {
+                Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $watchPath -Errors $errors -CheckDescription "The LOCKSTEP check (Check 13) for '$componentKey'"
+            }
             if ($null -eq $watchChanges) {
                 $changedFilesFailed = $true
                 break
             }
             if (-not [string]::IsNullOrWhiteSpace($watchChanges)) {
-                $changedFilesText = ($changedFilesText + "`n" + $watchChanges).Trim()
+                foreach ($changedFile in @($watchChanges -split "`r?`n")) {
+                    if (-not [string]::IsNullOrWhiteSpace($changedFile)) {
+                        [void]$changedFiles.Add($changedFile.Trim())
+                    }
+                }
             }
         }
+
+        if ($centralPackageComparisonReady -and -not $changedFilesFailed) {
+            $packageIds = Get-ProjectPackageReferenceClosure -ProjectPath $projectPath -RepositoryRoot $repositoryRoot -Errors $errors -ComponentKey $componentKey
+            if ($null -eq $packageIds) {
+                $changedFilesFailed = $true
+            }
+            else {
+                foreach ($packageId in @($packageIds)) {
+                    $basePackageVersion = if ($baseCentralPackageVersions.ContainsKey($packageId)) { $baseCentralPackageVersions[$packageId] } else { $null }
+                    $headPackageVersion = if ($headCentralPackageVersions.ContainsKey($packageId)) { $headCentralPackageVersions[$packageId] } else { $null }
+                    if (-not [string]::Equals($basePackageVersion, $headPackageVersion, [StringComparison]::Ordinal)) {
+                        [void]$changedFiles.Add("Directory.Packages.props ($packageId): '$basePackageVersion' -> '$headPackageVersion'")
+                        break
+                    }
+                }
+            }
+        }
+
         if ($changedFilesFailed) {
             continue
         }
@@ -978,7 +1173,7 @@ else {
         # Markdown outside wwwroot never reaches the published payload, so a
         # docs-only change must not force a version bump. Markdown UNDER
         # wwwroot is payload (dotnet publish copies wwwroot verbatim) and does.
-        $changedFiles = @($changedFilesText -split "`n" | Where-Object {
+        $changedFiles = @($changedFiles | Where-Object {
             -not [string]::IsNullOrWhiteSpace($_) -and -not (
                 $_.Trim().EndsWith('.md', [StringComparison]::OrdinalIgnoreCase) -and
                 $_ -notmatch '[\\/]wwwroot[\\/]'
@@ -997,8 +1192,10 @@ else {
         }
 
         $versionBumped = $false
+        $componentVersionComparison = $null
         if (-not [string]::IsNullOrWhiteSpace($baseVersion)) {
-            $versionBumped = -not [string]::Equals($baseVersion, $currentVersion, [StringComparison]::Ordinal)
+            $componentVersionComparison = Compare-VersionBump -BaseVersion $baseVersion -CurrentVersion $currentVersion -Field "Component '$componentKey' version"
+            $versionBumped = $componentVersionComparison.IsStrictBump
         }
         else {
             # No baseline version means this is a new component; treat as bumped if it has a valid version.
@@ -1006,8 +1203,10 @@ else {
         }
 
         $repositoryVersionBumped = $false
+        $repositoryVersionComparison = $null
         if (-not [string]::IsNullOrWhiteSpace($baseRepositoryVersion)) {
-            $repositoryVersionBumped = -not [string]::Equals($baseRepositoryVersion, $repositoryVersion, [StringComparison]::Ordinal)
+            $repositoryVersionComparison = Compare-VersionBump -BaseVersion $baseRepositoryVersion -CurrentVersion $repositoryVersion -Field 'repositoryVersion'
+            $repositoryVersionBumped = $repositoryVersionComparison.IsStrictBump
         }
         else {
             $repositoryVersionBumped = (-not [string]::IsNullOrWhiteSpace($repositoryVersion))
@@ -1015,15 +1214,23 @@ else {
 
         if (-not $versionBumped -or -not $repositoryVersionBumped) {
             $missing = [System.Collections.Generic.List[string]]::new()
+            $bumpErrorDetails = [System.Collections.Generic.List[string]]::new()
             if (-not $versionBumped) {
                 [void]$missing.Add("component version (current '$currentVersion', baseline '$baseVersion')")
+                if ($null -ne $componentVersionComparison) {
+                    [void]$bumpErrorDetails.Add($componentVersionComparison.ValidationError)
+                }
             }
             if (-not $repositoryVersionBumped) {
                 [void]$missing.Add("repositoryVersion (current '$repositoryVersion', baseline '$baseRepositoryVersion')")
+                if ($null -ne $repositoryVersionComparison) {
+                    [void]$bumpErrorDetails.Add($repositoryVersionComparison.ValidationError)
+                }
             }
 
             $missingText = ($missing | Sort-Object) -join ' and '
-            Add-ValidationError -Errors $errors -Message "Component '$componentKey' project files changed since '$baseRef' but $missingText were not bumped (LOCKSTEP). Bump the component version and repositoryVersion."
+            $changedInputList = (@($changedFiles | Sort-Object -Unique) -join ', ')
+            Add-ValidationError -Errors $errors -Message "Component '$componentKey' project files changed since '$baseRef' but $missingText were not bumped (LOCKSTEP). Strictly greater versions are required. $($bumpErrorDetails -join ' ') Changed input(s): $changedInputList. Bump the component version and repositoryVersion."
             $lockstepErrorCount++
         }
     }

@@ -62,6 +62,11 @@ function Get-ScriptDirectory {
     return Split-Path -Parent $scriptPath
 }
 
+$validatorHelpersPath = Join-Path (Get-ScriptDirectory) 'validate-component-versions.helpers.ps1'
+if (Test-Path -LiteralPath $validatorHelpersPath -PathType Leaf) {
+    . $validatorHelpersPath
+}
+
 function Resolve-PathFromBase {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -75,6 +80,49 @@ function Resolve-PathFromBase {
     return [System.IO.Path]::GetFullPath((Join-Path $BasePath $Path))
 }
 
+function Get-BuildRepositoryFinalPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$BasePath
+    )
+
+    $full = Resolve-PathFromBase -Path $Path -BasePath $BasePath
+    # Resolve direct link aliases even when Add-Type is unavailable in a restricted child process.
+    for ($linkHop = 0; $linkHop -lt 10; $linkHop++) {
+        $item = Get-Item -LiteralPath $full -Force
+        $targetProperty = $item.PSObject.Properties['Target']
+        if ($null -eq $targetProperty) {
+            break
+        }
+        $targets = @($targetProperty.Value)
+        if ($targets.Count -eq 0) {
+            break
+        }
+        $target = [string]$targets[0]
+        if ([string]::IsNullOrWhiteSpace($target)) {
+            break
+        }
+        $full = Resolve-PathFromBase -Path $target -BasePath (Split-Path -Parent $full)
+    }
+    if (Get-Command Get-OmpCanonicalDirectoryPath -ErrorAction SilentlyContinue) {
+        try {
+            $full = Get-OmpCanonicalDirectoryPath -Path $full
+        }
+        catch {
+            $full = [System.IO.Path]::GetFullPath($full)
+        }
+    }
+    if (Get-Command Get-OmpPlatformFullPath -ErrorAction SilentlyContinue) {
+        return Get-OmpPlatformFullPath -Path $full -BasePath $BasePath
+    }
+
+    $pathRoot = [System.IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $pathRoot.Length) {
+        $full = $full.TrimEnd('\', '/')
+    }
+    return $full
+}
+
 function Find-OmpRepositoryRoot {
     param(
         [string]$ConfiguredRoot,
@@ -84,6 +132,16 @@ function Find-OmpRepositoryRoot {
     $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($ConfiguredRoot)) {
         $candidates += $ConfiguredRoot
+    }
+
+    # Match resolve-platform-root.ps1 precedence: the explicit parameter wins,
+    # then OMP_PLATFORM_ROOT, then OpenModulePlatformRoot, then local fallbacks.
+    # Relative values stay anchored at the consumer repository root.
+    if (-not [string]::IsNullOrWhiteSpace($env:OMP_PLATFORM_ROOT)) {
+        $candidates += $env:OMP_PLATFORM_ROOT
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:OpenModulePlatformRoot)) {
+        $candidates += $env:OpenModulePlatformRoot
     }
 
     $candidates += $CurrentRepositoryRoot
@@ -388,7 +446,8 @@ function Publish-DotNetComponent {
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
         [Parameter(Mandatory = $true)][string]$BuildRoot,
         [Parameter(Mandatory = $true)][string]$Configuration,
-        [Parameter(Mandatory = $true)][string]$PathMapRoot
+        [Parameter(Mandatory = $true)][string]$PathMapRoot,
+        [Parameter(Mandatory = $false)][string]$OmpRepositoryRoot = ''
     )
 
     $projectPath = [string](Get-JsonPropertyValue -Object $Component -Name 'projectPath')
@@ -422,6 +481,10 @@ function Publish-DotNetComponent {
 
     $outputPath = Join-Path $BuildRoot ([string]$Component.componentKey)
     $pathMap = '{0}={1}' -f $RepositoryRoot.TrimEnd('\', '/'), $PathMapRoot
+    $platformRootArgument = @()
+    if (-not [string]::IsNullOrWhiteSpace($OmpRepositoryRoot)) {
+        $platformRootArgument = @('-p:OpenModulePlatformRoot={0}' -f $OmpRepositoryRoot)
+    }
     & dotnet publish $projectFile `
         -c $Configuration `
         -o $outputPath `
@@ -429,7 +492,8 @@ function Publish-DotNetComponent {
         --verbosity minimal `
         -p:ContinuousIntegrationBuild=true `
         -p:Deterministic=true `
-        "-p:PathMap=$pathMap" | ForEach-Object { Write-Host $_ }
+        "-p:PathMap=$pathMap" `
+        @platformRootArgument | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet publish failed for component '$($Component.componentKey)'."
     }
@@ -874,6 +938,12 @@ if (-not $BuildArtifacts) {
 }
 
 $ompRoot = Find-OmpRepositoryRoot -ConfiguredRoot $OmpRepositoryRoot -CurrentRepositoryRoot $repositoryRoot
+$ompRoot = Get-BuildRepositoryFinalPath -Path $ompRoot -BasePath $repositoryRoot
+$repositoryFinalPath = Get-BuildRepositoryFinalPath -Path $repositoryRoot -BasePath $repositoryRoot
+$publishPlatformRoot = ''
+if (-not [string]::Equals($ompRoot, $repositoryFinalPath, [StringComparison]::OrdinalIgnoreCase)) {
+    $publishPlatformRoot = $ompRoot
+}
 $newArtifactPackageScript = Join-Path $ompRoot 'scripts\deployment\new-omp-artifact-package.ps1'
 $buildRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-repository-objects-' + [Guid]::NewGuid().ToString('N'))
 $repositoryKey = [string](Get-JsonPropertyValue -Object $manifest -Name 'repositoryKey')
@@ -902,7 +972,8 @@ try {
             -RepositoryRoot $repositoryRoot `
             -BuildRoot $buildRoot `
             -Configuration $Configuration `
-            -PathMapRoot $pathMapRoot
+            -PathMapRoot $pathMapRoot `
+            -OmpRepositoryRoot $publishPlatformRoot
 
         if ([string]::IsNullOrWhiteSpace($payloadPath)) {
             $payloadPath = Publish-NodeWebComponent `
