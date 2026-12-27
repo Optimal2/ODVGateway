@@ -440,6 +440,95 @@ function Get-ComponentArtifactConfigurationMappings {
     return $result
 }
 
+function Merge-ComponentConfigurationMappings {
+    <#
+    .SYNOPSIS
+        Merges manifest and caller artifact-configuration mappings for one component.
+    .DESCRIPTION
+        The manifest mappings (component artifactConfigurationFiles) and the
+        caller mappings (-ArtifactConfigurationFile) are both relative-path=source-path
+        pairs. When both name the same relative path, the package manifest would
+        carry two entries and ArtifactPackageExtractor throws on the duplicate at
+        import. The merge de-duplicates by normalized relative path: the caller
+        mapping REPLACES the manifest mapping for the same path, and every other
+        entry keeps its position (manifest order first, caller-only paths appended
+        in caller order).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ComponentKey,
+        [string[]]$ManifestMappings = @(),
+        [string[]]$CallerMappings = @()
+    )
+
+    # Same normalization as Normalize-ZipPath in new-omp-artifact-package.ps1
+    # and NormalizeRelativeDeploymentPath in ArtifactPackageExtractor: trim,
+    # unify '\' and '/', drop empty segments (so 'config//x.json' folds to
+    # 'config/x.json'), and compare case-insensitively (OrdinalIgnoreCase),
+    # exactly like the duplicate detection on both sides of the package.
+    $normalizeRelativePath = {
+        param([string]$Value)
+        $unified = $Value.Trim().Replace('\', '/').Trim('/')
+        return ($unified.Split('/', [System.StringSplitOptions]::RemoveEmptyEntries) -join '/')
+    }
+
+    $merged = [System.Collections.Generic.List[string]]::new()
+    $indexByNormalizedPath = [System.Collections.Generic.Dictionary[string,int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $callerSeenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($mapping in @($ManifestMappings)) {
+        if ([string]::IsNullOrWhiteSpace($mapping)) {
+            continue
+        }
+
+        $separatorIndex = $mapping.IndexOf('=')
+        if ($separatorIndex -le 0 -or $separatorIndex -eq ($mapping.Length - 1)) {
+            throw "Configuration mapping for component '$ComponentKey' must use relative-path=source-path syntax: $mapping"
+        }
+
+        $normalizedPath = & $normalizeRelativePath $mapping.Substring(0, $separatorIndex)
+        if ([string]::IsNullOrWhiteSpace($normalizedPath)) {
+            throw "Configuration mapping for component '$ComponentKey' must use relative-path=source-path syntax: $mapping"
+        }
+
+        if ($indexByNormalizedPath.ContainsKey($normalizedPath)) {
+            throw "Duplicate artifact configuration relative path '$normalizedPath' for component '$ComponentKey' in artifactConfigurationFiles manifest entries."
+        }
+
+        $indexByNormalizedPath[$normalizedPath] = $merged.Count
+        $merged.Add($mapping)
+    }
+
+    foreach ($mapping in @($CallerMappings)) {
+        if ([string]::IsNullOrWhiteSpace($mapping)) {
+            continue
+        }
+
+        $separatorIndex = $mapping.IndexOf('=')
+        if ($separatorIndex -le 0 -or $separatorIndex -eq ($mapping.Length - 1)) {
+            throw "Configuration mapping for component '$ComponentKey' must use relative-path=source-path syntax: $mapping"
+        }
+
+        $normalizedPath = & $normalizeRelativePath $mapping.Substring(0, $separatorIndex)
+        if ([string]::IsNullOrWhiteSpace($normalizedPath)) {
+            throw "Configuration mapping for component '$ComponentKey' must use relative-path=source-path syntax: $mapping"
+        }
+
+        if (-not $callerSeenPaths.Add($normalizedPath)) {
+            throw "Duplicate artifact configuration relative path '$normalizedPath' for component '$ComponentKey' in -ArtifactConfigurationFile caller mappings."
+        }
+
+        if ($indexByNormalizedPath.ContainsKey($normalizedPath)) {
+            $merged[$indexByNormalizedPath[$normalizedPath]] = $mapping
+        }
+        else {
+            $indexByNormalizedPath[$normalizedPath] = $merged.Count
+            $merged.Add($mapping)
+        }
+    }
+
+    Write-Output -NoEnumerate $merged.ToArray()
+}
+
 function Publish-DotNetComponent {
     param(
         [Parameter(Mandatory = $true)][object]$Component,
@@ -1010,16 +1099,17 @@ try {
 
         Remove-RuntimeConfigurationFilesFromFolder -Path $payloadPath
 
-        $configurationFileArgs = [System.Collections.Generic.List[string]]::new()
-        foreach ($mapping in @(Get-ComponentArtifactConfigurationMappings -Component $component -RepositoryRoot $repositoryRoot)) {
-            $configurationFileArgs.Add($mapping)
+        $componentKeyValue = [string]$component.componentKey
+        $manifestMappings = @(Get-ComponentArtifactConfigurationMappings -Component $component -RepositoryRoot $repositoryRoot)
+        $callerMappings = @()
+        if ($configurationMappings.ContainsKey($componentKeyValue)) {
+            $callerMappings = @($configurationMappings[$componentKeyValue])
         }
 
-        if ($configurationMappings.ContainsKey([string]$component.componentKey)) {
-            foreach ($mapping in @($configurationMappings[[string]$component.componentKey])) {
-                $configurationFileArgs.Add($mapping)
-            }
-        }
+        $mergedMappings = Merge-ComponentConfigurationMappings `
+            -ComponentKey $componentKeyValue `
+            -ManifestMappings $manifestMappings `
+            -CallerMappings $callerMappings
 
         $artifactPackageArgs = @{
             ModuleKey = [string]$component.moduleKey
@@ -1029,7 +1119,7 @@ try {
             Version = [string]$component.version
             PayloadPath = $payloadPath
             OutputPath = $artifactsRoot
-            ConfigurationFile = @($configurationFileArgs)
+            ConfigurationFile = @($mergedMappings)
         }
         $minModuleDefinitionVersion = [string](Get-JsonPropertyValue -Object $component -Name 'minModuleDefinitionVersion')
         if (-not [string]::IsNullOrWhiteSpace($minModuleDefinitionVersion)) {
