@@ -117,11 +117,11 @@ public sealed class WebClientHostIdentityTests
     }
 
     [Fact]
-    public void HostIdentityWarning_ConcreteHostFiltering_ReturnsNull()
+    public void HostIdentityWarning_ConcreteHostFiltering_ExplainsTranslatedPorts()
     {
         var fallback = new WebClientSourceFallbackOptions();
 
-        Assert.Null(
+        Assert.Contains("publicOrigin",
             WebClientHostIdentityWarnings.Build(
                 fallback,
                 WebClientFallbackUrlBuilder.ParseHostFilteringAllowedHosts("example.com")));
@@ -155,7 +155,7 @@ public sealed class WebClientHostIdentityTests
     }
 
     [Fact]
-    public async Task Source_DnsHostGroundedByResolution_ProxySucceeds()
+    public async Task Source_LocalDnsAnswer_RequiresDeclaration()
     {
         using var factory = new DnsGroundedProxyFactory();
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
@@ -168,8 +168,8 @@ public sealed class WebClientHostIdentityTests
             $"/source/{Uri.EscapeDataString(session.SessionKey)}/0",
             TestContext.Current.CancellationToken);
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(1, factory.Handler.RequestCount);
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Equal(0, factory.Handler.RequestCount);
     }
 
     [Fact]
@@ -188,6 +188,29 @@ public sealed class WebClientHostIdentityTests
 
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
         Assert.Equal(0, factory.Handler.RequestCount);
+    }
+
+    [Fact]
+    public async Task Source_ForwardedOrigin_ChecksRedirectPort()
+    {
+        using var factory = new DnsGroundedProxyFactory();
+        using var app = factory.WithWebHostBuilder(builder => builder
+            .UseSetting("ODVGateway:ForwardedProxy:Enabled", "true")
+            .UseSetting("ODVGateway:ForwardedProxy:KnownProxies:0", "192.0.2.10")
+            .UseSetting("ODVGateway:WebClientSourceFallback:PublicOrigin", "https://gateway.example:8443"));
+        using var client = app.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Forwarded-Host", "gateway.example:8443");
+        client.DefaultRequestHeaders.Add("X-Forwarded-Proto", "https");
+        client.DefaultRequestHeaders.Add("X-Forwarded-For", "192.0.2.11");
+        factory.Handler.Redirect = new Uri("https://gateway.example:9443/next");
+        var session = StoreSession(app);
+        using var response = await client.GetAsync(
+            $"/source/{Uri.EscapeDataString(session.SessionKey)}/0",
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
+        Assert.Equal(1, factory.Handler.RequestCount);
+        Assert.Equal("https://gateway.example:8443", factory.Handler.Origin);
     }
 
     private static GatewaySession StoreSession(WebApplicationFactory<Program> factory)
@@ -289,6 +312,7 @@ public sealed class WebClientHostIdentityTests
             app.Use(async (context, nextMiddleware) =>
             {
                 context.Connection.LocalIpAddress = IPAddress.Parse("10.0.0.30");
+                context.Connection.RemoteIpAddress = IPAddress.Parse("192.0.2.10");
                 context.Connection.LocalPort = 80;
                 await nextMiddleware();
             });
@@ -298,6 +322,8 @@ public sealed class WebClientHostIdentityTests
 
     private sealed class StubHandler : HttpMessageHandler
     {
+        public Uri? Redirect { get; set; }
+        public string? Origin { get; private set; }
         public int RequestCount { get; private set; }
 
         protected override Task<HttpResponseMessage> SendAsync(
@@ -305,6 +331,14 @@ public sealed class WebClientHostIdentityTests
             CancellationToken cancellationToken)
         {
             RequestCount++;
+            Origin = request.RequestUri?.GetLeftPart(UriPartial.Authority);
+            if (Redirect is not null)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Redirect)
+                {
+                    Headers = { Location = Redirect }
+                });
+            }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new ByteArrayContent([1, 2, 3, 4])

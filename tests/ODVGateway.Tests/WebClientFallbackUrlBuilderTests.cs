@@ -314,8 +314,7 @@ public sealed class WebClientFallbackUrlBuilderTests
             .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
 
         Assert.Same(WebClientFallbackUrlResult.None, result);
-        // The injected resolver, not the system DNS resolver, is used.
-        Assert.Contains("other-server", resolver.ResolveCalls);
+        Assert.Empty(resolver.ResolveCalls);
     }
 
     [Fact]
@@ -328,6 +327,7 @@ public sealed class WebClientFallbackUrlBuilderTests
         context.Request.Scheme = "http";
         context.Request.Host = new HostString("10.20.30.40:8080");
         context.Connection.LocalIpAddress = IPAddress.Parse("10.20.30.40");
+        context.Connection.LocalPort = 8080;
 
         var options = new WebClientSourceFallbackOptions
         {
@@ -412,8 +412,31 @@ public sealed class WebClientFallbackUrlBuilderTests
         Assert.Same(WebClientFallbackUrlResult.None, result);
     }
 
+    [Theory]
+    [InlineData("https://gateway.example", "gateway.example", true)]
+    [InlineData("https://gateway.example:8443", "gateway.example:8443", true)]
+    [InlineData("https://gateway.example", "gateway.example:8443", false)]
+    [InlineData("http://gateway.example:443", "gateway.example", false)]
+    [InlineData("https://gateway.example", "other.example", false)]
+    [InlineData("https://gateway.example/path", "gateway.example", false)]
+    public void PublicOrigin_AcrossPortMapping(string origin, string host, bool expected)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString(host);
+        context.Connection.LocalPort = 5000;
+        var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
+        using var config = new Microsoft.Extensions.Configuration.ConfigurationManager();
+        config["PublicOrigin"] = origin;
+        Microsoft.Extensions.Configuration.ConfigurationBinder.Bind(config, options);
+        var builder = new WebClientFallbackUrlBuilder();
+        var result = builder.BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
+        Assert.Equal(expected, result.Kind == WebClientFallbackUrlKind.Template);
+        Assert.Equal(expected, builder.IsAllowedForServerFetch(context.Request, new Uri($"https://{host}/next"), options));
+    }
+
     [Fact]
-    public void Build_RelativeTemplate_DnsHostResolvingToLocalEndpoint_ReturnsUrl_F1()
+    public void Build_RelativeTemplate_LocalDnsAnswerRequiresDeclaration()
     {
         var context = new DefaultHttpContext();
         context.Request.Scheme = "http";
@@ -425,8 +448,7 @@ public sealed class WebClientFallbackUrlBuilderTests
             new Dictionary<string, IPAddress[]> { ["odv.example.org"] = [IPAddress.Parse("10.0.0.30")] },
             [IPAddress.Parse("10.0.0.30")]));
         var result = builder.BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
-        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
-        Assert.Equal("http://odv.example.org/WebClientODV/DocumentView/GetStream/?ticket=file-1", result.Url);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
     }
 
     [Fact]
@@ -446,7 +468,7 @@ public sealed class WebClientFallbackUrlBuilderTests
     }
 
     [Fact]
-    public void Build_RelativeTemplate_DnsHostResolvingToInterfaceAddress_ReturnsUrl_F1()
+    public void Build_RelativeTemplate_InterfaceDnsAnswerRequiresDeclaration()
     {
         var context = new DefaultHttpContext();
         context.Request.Scheme = "http";
@@ -455,10 +477,10 @@ public sealed class WebClientFallbackUrlBuilderTests
         context.Connection.LocalPort = 80;
         var options = new WebClientSourceFallbackOptions { UseFilePathUrlWhenDirectFileMissing = false };
         var builder = new WebClientFallbackUrlBuilder(new FakeHostResolver(
-            new Dictionary<string, IPAddress[]> { ["odv.example.org"] = [IPAddress.Parse("10.0.0.31")] },
+            new Dictionary<string, IPAddress[]> { ["odv.example.org"] = [IPAddress.Parse("10.0.0.31"), IPAddress.Parse("192.0.2.1")] },
             [IPAddress.Parse("10.0.0.31")]));
         var result = builder.BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
-        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
     }
 
     [Fact]
@@ -476,7 +498,7 @@ public sealed class WebClientFallbackUrlBuilderTests
     }
 
     [Fact]
-    public void Build_ForwardedProxyEnabled_FromKnownProxy_SkipsArrivalPortCheck_F2()
+    public void Build_ForwardedProxyEnabled_FromKnownProxy_RequiresDeclaredOrigin()
     {
         var context = new DefaultHttpContext();
         context.Request.Scheme = "https";
@@ -487,7 +509,7 @@ public sealed class WebClientFallbackUrlBuilderTests
         options.SetForwardedProxy(true, ["10.0.0.5"]);
         var result = new WebClientFallbackUrlBuilder()
             .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
-        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
     }
 
     [Fact]
@@ -506,7 +528,7 @@ public sealed class WebClientFallbackUrlBuilderTests
     }
 
     [Fact]
-    public void Build_ForwardedProxy_OriginalRemoteIsKnownProxy_SkipsArrivalPortCheck()
+    public void Build_ForwardedProxy_OriginalRemoteIsKnownProxy_RequiresDeclaredOrigin()
     {
         // Forwarded-header processing replaced RemoteIpAddress with the
         // forwarded client address; the captured original remote address is
@@ -522,7 +544,7 @@ public sealed class WebClientFallbackUrlBuilderTests
         options.SetForwardedProxy(true, ["10.0.0.5"]);
         var result = new WebClientFallbackUrlBuilder()
             .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
-        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
     }
 
     [Fact]
@@ -569,7 +591,7 @@ public sealed class WebClientFallbackUrlBuilderTests
     }
 
     [Fact]
-    public void Build_WildcardHostFiltering_GroundsSubdomain_F3()
+    public void Build_WildcardHostFiltering_RequiresDeclaration()
     {
         var context = new DefaultHttpContext();
         context.Request.Scheme = "https";
@@ -578,7 +600,7 @@ public sealed class WebClientFallbackUrlBuilderTests
         options.SetHostFilteringAllowedHosts(["*.example.org"]);
         var result = new WebClientFallbackUrlBuilder()
             .BuildFallbackUrl(context.Request, "session-key", CreateFile(), options);
-        Assert.Equal(WebClientFallbackUrlKind.Template, result.Kind);
+        Assert.Same(WebClientFallbackUrlResult.None, result);
     }
 
     [Theory]

@@ -130,6 +130,8 @@ public sealed class WebClientSourceFallbackOptions
 {
     public bool Enabled { get; set; } = true;
 
+    public string? PublicOrigin { get; set; }
+
     public bool RequireSameHost { get; set; } = true;
 
     public string[] AllowedHosts { get; set; } = [];
@@ -152,11 +154,8 @@ public sealed class WebClientSourceFallbackOptions
 
     /// <summary>
     /// Snapshot of whether forwarded-proxy handling is enabled, populated at
-    /// startup like <see cref="HostFilteringAllowedHosts"/>. When enabled, a
-    /// trusted proxy rewrites the request host/scheme but not the connection
-    /// endpoint, so the same-host rule cannot compare the target port with
-    /// the arrival port and skips that comparison. Defaults to false, which
-    /// keeps existing configurations on the arrival-port check.
+    /// startup like <see cref="HostFilteringAllowedHosts"/>. Requests from a known
+    /// proxy require PublicOrigin for same-host server fetches.
     /// </summary>
     public bool ForwardedProxyEnabled { get; private set; }
 
@@ -167,9 +166,8 @@ public sealed class WebClientSourceFallbackOptions
 
     /// <summary>
     /// Snapshot of the <c>forwardedProxy.knownProxies</c> addresses, populated
-    /// at startup together with <see cref="ForwardedProxyEnabled"/>. The
-    /// same-host arrival-port check is skipped only for requests whose
-    /// connection actually arrived from one of these addresses.
+    /// at startup together with <see cref="ForwardedProxyEnabled"/>. These
+    /// identify the original connection before header processing.
     /// </summary>
     public string[] ForwardedProxyKnownProxies { get; private set; } = [];
 

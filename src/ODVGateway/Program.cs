@@ -95,7 +95,6 @@ builder.Services.AddSingleton<OpenDocViewerDistResolver>();
 builder.Services.AddSingleton<OpenDocViewerBundleFactory>();
 builder.Services.AddSingleton<OpenDocViewerIndexRenderer>();
 builder.Services.AddSingleton<WebClientSourceProxyLimiter>();
-builder.Services.AddSingleton<IWebClientHostAddressResolver, SystemWebClientHostAddressResolver>();
 builder.Services.AddSingleton<WebClientFallbackUrlBuilder>();
 // The gateway sets the session Cookie header manually per request. Cookies
 // from the upstream must never be stored in a shared CookieContainer, and
@@ -1886,17 +1885,16 @@ internal static class WebClientHostIdentityWarnings
             return null;
         }
 
-        if (!WebClientFallbackUrlBuilder.IsHostFilteringUnrestricted(hostFilteringAllowedHosts))
+        if (!string.IsNullOrWhiteSpace(fallback.PublicOrigin))
         {
             return null;
         }
 
-        return "ODVGateway webClientSourceFallback is enabled with requireSameHost and no allowedHosts, " +
-            "while host filtering accepts any host (the AllowedHosts list is missing or \"*\"). " +
-            "Server-side WebClient fetches then require the request host to resolve to this machine " +
-            "or match the gateway's own connection endpoint and arrival port, and requests addressed " +
-            "to other hosts are refused. Optionally declare the gateway's host names in the ASP.NET " +
-            "Core AllowedHosts list or in webClientSourceFallback.allowedHosts.";
+        var identity = WebClientFallbackUrlBuilder.IsHostFilteringUnrestricted(hostFilteringAllowedHosts)
+            ? "Only the local IP literal is available without an exact AllowedHosts entry."
+            : "Only exact AllowedHosts entries can identify a server by name.";
+        return $"WebClient server fetches via known proxies or translated ports will be refused. {identity} " +
+            "For these deployments set webClientSourceFallback.publicOrigin to the external HTTP(S) origin.";
     }
 }
 

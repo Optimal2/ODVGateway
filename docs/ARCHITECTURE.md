@@ -389,15 +389,7 @@ Each frame is capped by `maxSourcePackFrameBytes` (default 64 MiB).
 Protocols: HTTP or HTTPS as terminated by IIS or Kestrel. The gateway opens
 outbound HTTP connections only to fallback URLs, which by default must be on the
 same host as the incoming request (`requireSameHost`) or in
-`webClientSourceFallback.allowedHosts`. Same host means the request host with
-the same scheme and effective port (a Host header without a port means the
-scheme default), and the request host itself must be grounded server-side:
-it matches a concrete top-level `AllowedHosts` list (a leading `*.` entry
-matches subdomains on a dot boundary) or the connection's local endpoint, or
-it is a DNS name that resolves to this machine. The target port must equal
-the arrival port, except when the request actually arrived from a
-`forwardedProxy.knownProxies` address. A request Host
-naming another server is refused.
+`webClientSourceFallback.allowedHosts`. The target must match the request scheme, host and effective port. Set `webClientSourceFallback.publicOrigin` to one exact external origin for a load balancer, port translation or a known proxy. Otherwise use an exact top-level `AllowedHosts` name on the arrival port, or the local IP literal and port with open filtering. Wildcards and DNS answers do not establish identity.
 
 ODVGateway has no runtime dependency on OpenModulePlatform packages. The only
 package reference is `NLog.Web.AspNetCore` (`ODVGateway.csproj`).
@@ -451,13 +443,13 @@ Settings that change behaviour most:
 | `webClientSourceFallback.proxyThroughGatewayAboveSourceCount` | `1000` | Below it the browser fetches WebClient URLs itself. |
 | `webClientSourceFallback.proxyMaxConcurrency` | `14` | Shared upstream-fetch cap for `/source` and `/source-pack`. |
 | `forwardedProxy.enabled` / `knownProxies` | `false` / `[]` | Opt-in forwarded scheme, host and remote-IP processing, restricted to exact trusted proxy addresses. |
-| `webClientSourceFallback.requireSameHost` / `allowedHosts` | `true` / `[]` | Which hosts the gateway may call or link. Same host means the request host with the same scheme and effective port and, for server-side fetches, the arrival port; the request host itself must be grounded (a concrete top-level `AllowedHosts` entry, a local endpoint, or a DNS name resolving to this machine). Browser-only bundle URLs keep the historical same-host behaviour. A startup warning is logged when the fallback is enabled with `requireSameHost` and no `allowedHosts` while host filtering accepts any host; `/health` reports `webClientSourceFallback.hostFilteringUnrestricted`. |
+| `webClientSourceFallback.requireSameHost` / `allowedHosts` | `true` / `[]` | The target must match the request scheme, host and effective port. Set `webClientSourceFallback.publicOrigin` to one exact external origin for a load balancer, port translation or a known proxy. Otherwise use an exact top-level `AllowedHosts` name on the arrival port, or the local IP literal and port with open filtering. Wildcards and DNS answers do not establish identity. |
 | `openDocViewerDistPath` / `requireExplicitOpenDocViewerDistPath` | `""` / `false` | Where the viewer comes from; whether probing is allowed. |
 | `sessionTtlMinutes` / `maxConcurrentSessions` | `30` / `50000` | Session lifetime and capacity. |
 | `maxSourcePackFrameBytes` / `maxSourceProxyBytes` | 64 MiB / `0` (follows `maxSourcePackFrameBytes`) | Per-file byte caps. |
 | `contentSecurityPolicy` | `null` | Replaces the default CSP. |
 | `metadataAliases` | `{}` | Copies chosen metadata fields into `metadata` for print templates. |
-| Top-level `AllowedHosts` | `localhost;127.0.0.1` in the sample | ASP.NET Core host filtering. A concrete list also declares the gateway's host names for the WebClient same-host rule (a leading `*.` entry matches subdomains); the OMP artifact configuration omits it, in which case DNS host names that resolve to this machine are grounded without a declaration and a startup warning describes the rule when the fallback is enabled with `requireSameHost`. |
+| Top-level `AllowedHosts` | `localhost;127.0.0.1` in the sample | ASP.NET Core host filtering. Only exact names establish a same-host server identity. |
 
 The `inlineSources` and `remoteInlineSources` sections ship with `enabled:
 false`; they are bound and reported by `/health`, but the bundle factory never
@@ -506,11 +498,7 @@ rests on four mechanisms:
    (`requireSameHost`, default `true`). Relative URLs are composed from the
    incoming request host and then checked with the same rule: the target must
    name the request host with the same scheme and effective port, and the
-   request host itself must be grounded server-side (a concrete top-level
-   `AllowedHosts` entry, an IP literal equal to the connection's local
-   endpoint, `localhost` on a loopback connection, or a DNS name resolving to
-   this machine), and the target port must equal the arrival port except when
-   the request actually arrived from a `forwardedProxy.knownProxies` address.
+   request authority must satisfy the server identity rule in section 5.
    A Host header without a port means
    the scheme default, so a same-host URL on another port is refused, as is a
    request Host naming another server. Bundle URLs handed only to the browser

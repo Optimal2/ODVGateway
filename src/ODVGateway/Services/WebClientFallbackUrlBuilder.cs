@@ -157,22 +157,19 @@ public sealed record WebClientFallbackUrlResult(string? Url, WebClientFallbackUr
 
 public sealed class WebClientFallbackUrlBuilder
 {
-    internal static readonly SystemWebClientHostAddressResolver DefaultResolver = new();
-
     // Set by startup middleware before forwarded-header processing replaces
     // Connection.RemoteIpAddress with the forwarded client address, so the
     // arrival-port rule can tell a proxy-supplied Host from a direct one.
     internal const string OriginalRemoteIpAddressItemKey = "ODVGateway.OriginalRemoteIpAddress";
 
-    private readonly IWebClientHostAddressResolver _resolver;
-
-    public WebClientFallbackUrlBuilder() : this(DefaultResolver)
+    public WebClientFallbackUrlBuilder()
     {
     }
 
+    // Retain the constructor for existing callers. Resolution is never an authorization input.
     public WebClientFallbackUrlBuilder(IWebClientHostAddressResolver resolver)
     {
-        _resolver = resolver;
+        ArgumentNullException.ThrowIfNull(resolver);
     }
 
     /// <summary>
@@ -343,7 +340,7 @@ public sealed class WebClientFallbackUrlBuilder
     /// it when it builds a URL, so both paths enforce the same allowedHosts and
     /// requireSameHost rules.
     /// "Same host" additionally requires the request host itself to be grounded
-    /// in server-side identity: either the configured host-filtering
+    /// in server-side identity: the public origin, the configured host-filtering
     /// "AllowedHosts" list names it (host filtering already constrains real
     /// request Hosts to that list), or the connection's local endpoint carries
     /// it. A request Host that matches neither is not trusted for server-side
@@ -353,15 +350,6 @@ public sealed class WebClientFallbackUrlBuilder
         HttpRequest request,
         Uri absolute,
         WebClientSourceFallbackOptions options)
-    {
-        return IsAllowedFallbackUrl(request, absolute, options, DefaultResolver);
-    }
-
-    internal static bool IsAllowedFallbackUrl(
-        HttpRequest request,
-        Uri absolute,
-        WebClientSourceFallbackOptions options,
-        IWebClientHostAddressResolver resolver)
     {
         if (!absolute.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
             !absolute.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
@@ -377,11 +365,11 @@ public sealed class WebClientFallbackUrlBuilder
             return true;
         }
 
-        return !options.RequireSameHost || IsSameHostTarget(request, absolute, options, resolver);
+        return !options.RequireSameHost || IsSameHostTarget(request, absolute, options);
     }
 
     /// <summary>
-    /// The grounded server-side rule using this builder's resolver. The
+    /// The grounded server-side rule. The
     /// gateway fetch path calls it for the initial URL and every redirect hop.
     /// </summary>
     public bool IsAllowedForServerFetch(
@@ -389,7 +377,15 @@ public sealed class WebClientFallbackUrlBuilder
         Uri absolute,
         WebClientSourceFallbackOptions options)
     {
-        return IsAllowedFallbackUrl(request, absolute, options, _resolver);
+        var allowed = IsAllowedFallbackUrl(request, absolute, options);
+        if (!allowed)
+        {
+            request.HttpContext.RequestServices?.GetService<ILogger<WebClientFallbackUrlBuilder>>()?
+                .LogWarning("WebClient fetch refused for {Host}:{Port}. Check source allowlist and publicOrigin against the request and listener.",
+                    absolute.Host, absolute.Port);
+        }
+
+        return allowed;
     }
 
     private bool IsAllowedForContext(
@@ -462,8 +458,7 @@ public sealed class WebClientFallbackUrlBuilder
     private static bool IsSameHostTarget(
         HttpRequest request,
         Uri absolute,
-        WebClientSourceFallbackOptions options,
-        IWebClientHostAddressResolver resolver)
+        WebClientSourceFallbackOptions options)
     {
         if (!absolute.Scheme.Equals(request.Scheme, StringComparison.OrdinalIgnoreCase))
         {
@@ -484,26 +479,41 @@ public sealed class WebClientFallbackUrlBuilder
             return false;
         }
 
-        // The target port must also be the port the request actually arrived
-        // on. The shipped hosting models (in-process IIS per web.config and
-        // standalone Kestrel) both report the real binding port in
-        // Connection.LocalPort. A trusted proxy rewrites Host/scheme but not
-        // the connection endpoint, so for a request that actually arrived
-        // from a known proxy the forwarded port cannot be compared with the
-        // internal arrival port and this check is skipped. A direct client
-        // on the same deployment keeps its raw Host and keeps the check.
-        // LocalPort 0 means the transport did not report a port (for example
-        // in-memory test servers), so there is nothing to compare against.
-        if (!IsFromKnownProxy(request, options))
+        // Only a configured origin can declare a translated port. Never
+        // infer an outbound authority from DNS or a forwarded Host.
+        if (!string.IsNullOrWhiteSpace(options.PublicOrigin))
         {
-            var localPort = request.HttpContext.Connection.LocalPort;
-            if (localPort > 0 && absolute.Port != localPort)
-            {
-                return false;
-            }
+            return MatchesOrigin(options.PublicOrigin, absolute);
         }
 
-        return IsRequestHostGrounded(request, options.HostFilteringAllowedHosts, resolver);
+        if (IsFromKnownProxy(request, options))
+        {
+            return false;
+        }
+
+        var connection = request.HttpContext.Connection;
+        if (connection.LocalPort > 0 ? absolute.Port != connection.LocalPort : !absolute.IsDefaultPort)
+        {
+            return false;
+        }
+
+        if (!IsHostFilteringUnrestricted(options.HostFilteringAllowedHosts))
+        {
+            return options.HostFilteringAllowedHosts.Any(entry =>
+                entry.Equals(absolute.Host, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return connection.LocalPort > 0 && connection.LocalIpAddress is { } local &&
+            IPAddress.TryParse(absolute.Host, out var address) &&
+            NormalizeAddress(address).Equals(NormalizeAddress(local));
+    }
+
+    private static bool MatchesOrigin(string value, Uri target)
+    {
+        return Uri.TryCreate(value.Trim(), UriKind.Absolute, out var origin) &&
+            origin.UserInfo.Length == 0 && origin.PathAndQuery == "/" && origin.Fragment.Length == 0 &&
+            origin.Scheme == target.Scheme && origin.Port == target.Port &&
+            origin.Host.Equals(target.Host, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsFromKnownProxy(
@@ -550,113 +560,9 @@ public sealed class WebClientFallbackUrlBuilder
         return -1;
     }
 
-    private static bool IsRequestHostGrounded(
-        HttpRequest request,
-        string[] hostFilteringAllowedHosts,
-        IWebClientHostAddressResolver resolver)
-    {
-        var requestHost = request.Host.Host;
-        if (!IsHostFilteringUnrestricted(hostFilteringAllowedHosts))
-        {
-            // The operator declared the gateway's host names. Compare by name
-            // only: the arrival port is echoed into same-host targets and is
-            // checked there.
-            return hostFilteringAllowedHosts.Any(entry => HostFilteringEntryMatchesHost(entry, requestHost));
-        }
-
-        var local = request.HttpContext.Connection.LocalIpAddress;
-        if (local is null)
-        {
-            return false;
-        }
-
-        // "localhost" always resolves to the loopback family. It is grounded
-        // only when the connection itself arrived on loopback, so a remote
-        // caller cannot use it to reach loopback services.
-        if (requestHost.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-        {
-            return IPAddress.IsLoopback(local);
-        }
-
-        if (IPAddress.TryParse(requestHost, out var requestIp))
-        {
-            if (IPAddress.IsLoopback(requestIp))
-            {
-                return IPAddress.IsLoopback(local);
-            }
-
-            return NormalizeAddress(requestIp).Equals(NormalizeAddress(local));
-        }
-
-        // A DNS host name is grounded when it resolves to the connection's
-        // local endpoint or to any address assigned to this machine. A name
-        // that resolves elsewhere (or not at all) is refused. Resolution is
-        // cached briefly by the resolver; the fetch itself re-resolves, so a
-        // DNS answer change between check and fetch remains a residual -
-        // every redirect hop re-runs this grounded check before fetching.
-        var resolved = resolver.ResolveHost(requestHost);
-        if (resolved.Length == 0)
-        {
-            return false;
-        }
-
-        var localAddresses = resolver.GetLocalAddresses();
-        return resolved.Any(resolvedAddress =>
-        {
-            var normalized = NormalizeAddress(resolvedAddress);
-            return normalized.Equals(NormalizeAddress(local)) ||
-                localAddresses.Any(localAddress => normalized.Equals(NormalizeAddress(localAddress)));
-        });
-    }
-
     private static IPAddress NormalizeAddress(IPAddress address)
     {
         return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
-    }
-
-    private static bool HostFilteringEntryMatchesHost(string entry, string requestHost)
-    {
-        var normalized = entry.Trim();
-        if (normalized.Length == 0 || normalized.Equals("*", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        // A leading "*." is a suffix wildcard on a dot boundary, as in
-        // ASP.NET Core host filtering: "*.example.org" grounds
-        // "odv.example.org" but neither "example.org" itself nor
-        // "example.org.evil" / "evilexample.org".
-        if (normalized.StartsWith("*.", StringComparison.Ordinal))
-        {
-            var suffix = normalized[1..];
-            var hostPart = suffix;
-            var portIndex = hostPart.LastIndexOf(':');
-            if (portIndex > 0 && int.TryParse(hostPart[(portIndex + 1)..], out _))
-            {
-                hostPart = hostPart[..portIndex];
-            }
-
-            return requestHost.Length > hostPart.Length &&
-                requestHost.EndsWith(hostPart, StringComparison.OrdinalIgnoreCase);
-        }
-
-        // Only treat the entry as a URI when it carries an explicit http/https
-        // scheme, mirroring HostMatches.
-        if (Uri.TryCreate(normalized, UriKind.Absolute, out var normalizedUri) &&
-            (normalizedUri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
-             normalizedUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
-        {
-            return normalizedUri.Host.Equals(requestHost, StringComparison.OrdinalIgnoreCase);
-        }
-
-        // Bare "host" and "host:port" entries (including bracketed IPv6) share
-        // one parse through a synthetic http URI.
-        if (Uri.TryCreate("http://" + normalized, UriKind.Absolute, out var prefixedUri))
-        {
-            return prefixedUri.Host.Equals(requestHost, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return normalized.Equals(requestHost, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool HostMatches(string configuredHost, Uri absolute)
@@ -675,10 +581,7 @@ public sealed class WebClientFallbackUrlBuilder
             (configuredUri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
              configuredUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
         {
-            return HostAndPortMatch(
-                configuredUri.Host,
-                configuredUri.IsDefaultPort ? null : configuredUri.Port,
-                absolute);
+            return MatchesOrigin(normalizedHost, absolute);
         }
 
         var configuredPort = (int?)null;
