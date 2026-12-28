@@ -426,6 +426,30 @@ function Test-PesterAllowAllSkipped {
     return ''
 }
 
+function Initialize-PesterRegistryRoot {
+    <#
+    .SYNOPSIS
+        Creates HKCU\Software\Pester before parallel children start.
+    .DESCRIPTION
+        Pester's TestRegistry plugin creates that key with Test-Path followed
+        by New-Item. On a fresh machine (every hosted CI runner) children that
+        reach it together race, and each loser fails its whole first suite
+        with "A key in this path already exists" (scheduled CI runs on
+        2026-12-21 and 2026-12-28). CreateSubKey opens or creates atomically
+        and never deletes existing content, so it is safe to repeat.
+    #>
+    param([Parameter(Mandatory = $false)][string] $SubKey = 'Software\Pester')
+
+    if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+        return
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKey)
+    if ($null -eq $key) {
+        throw "Could not create or open the registry key 'HKCU\$SubKey'."
+    }
+    $key.Dispose()
+}
+
 function Write-PesterChildLogTail {
     <#
     .SYNOPSIS
@@ -453,6 +477,25 @@ function Write-PesterChildLogTail {
         if (Test-Path -LiteralPath $LogFile -PathType Leaf) {
             $lines = [System.IO.File]::ReadAllLines($LogFile)
             $first = [Math]::Max(0, $lines.Length - $MaxLines)
+            # An early suite's failure scrolls out of the tail when many green
+            # suites follow it, so print those failure blocks first.
+            $budget = $MaxLines
+            $blockEnd = -1
+            for ($n = 0; $n -lt $first -and $budget -gt 0; $n++) {
+                if ($lines[$n] -match '^(?:##\[error\]|::error::|\x1b\[[0-9;]*m|\s)*\[-\]') {
+                    if ($blockEnd -lt 0) {
+                        Write-Host "----- failures before the tail -----"
+                    }
+                    $blockEnd = $n + 20
+                }
+                if ($n -le $blockEnd) {
+                    Write-Host $lines[$n]
+                    $budget--
+                }
+            }
+            if ($blockEnd -ge 0) {
+                Write-Host "----- tail -----"
+            }
             for ($n = $first; $n -lt $lines.Length; $n++) {
                 Write-Host $lines[$n]
             }
@@ -608,6 +651,8 @@ function Invoke-PesterParallelParent {
     # the inventory counts. Kept on failure for diagnosis, removed on green.
     $runDir = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-pester-parallel-' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $runDir -Force
+
+    Initialize-PesterRegistryRoot
 
     # Children are System.Diagnostics.Process instances, not Start-Process:
     # Start-Process -PassThru with -RedirectStandardOutput leaves ExitCode
