@@ -81,6 +81,9 @@ for its `0.1.x` release line.
 
 ### Fixed
 
+- `scripts/omp/export-universal-package.ps1` exports a package with exactly one
+  object in Windows PowerShell 5.1, refuses an empty package, and keeps an earlier
+  package with the same name until the new one is complete.
 - Server-side WebClient fetch targets are resolved from declared or local host identity:
   with `webClientSourceFallback.requireSameHost` and no `allowedHosts`, the request host
   must be grounded (a concrete top-level `AllowedHosts` entry, the connection's local endpoint, or a DNS name resolving to this machine)

@@ -705,7 +705,11 @@ try {
             -Configuration $Configuration
     }
 
-    $files = Get-UniversalPackageFiles -ObjectRoot $objectRoot
+    $files = @(Get-UniversalPackageFiles -ObjectRoot $objectRoot)
+    if ($files.Count -eq 0) {
+        throw 'No portable objects were produced, so no package was written.'
+    }
+
     $manifestItems = @(
         foreach ($file in $files) {
             $item = [ordered]@{
@@ -744,21 +748,36 @@ try {
         items = $manifestItems
     }
 
-    if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
-        Remove-Item -LiteralPath $outputPath -Force
-    }
-
-    $archive = [System.IO.Compression.ZipFile]::Open($outputPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    # Write under a temporary name, so a failed export leaves an earlier package
+    # with the same name untouched.
+    $partialPath = '{0}.{1}.partial' -f $outputPath, [Guid]::NewGuid().ToString('N')
     try {
-        foreach ($file in $files) {
-            Add-ZipEntryFromFile -Archive $archive -SourcePath $file.FullName -EntryName $file.Path
+        $archive = [System.IO.Compression.ZipFile]::Open($partialPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($file in $files) {
+                Add-ZipEntryFromFile -Archive $archive -SourcePath $file.FullName -EntryName $file.Path
+            }
+
+            $manifestJson = $manifest | ConvertTo-Json -Depth 20
+            Add-ZipEntryFromText -Archive $archive -EntryName 'omp-universal-package.json' -Text $manifestJson
+        }
+        finally {
+            $archive.Dispose()
         }
 
-        $manifestJson = $manifest | ConvertTo-Json -Depth 20
-        Add-ZipEntryFromText -Archive $archive -EntryName 'omp-universal-package.json' -Text $manifestJson
+        if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
+            # File.Replace refuses a read-only target.
+            Set-ItemProperty -LiteralPath $outputPath -Name IsReadOnly -Value $false
+            [System.IO.File]::Replace($partialPath, $outputPath, [NullString]::Value)
+        }
+        else {
+            [System.IO.File]::Move($partialPath, $outputPath)
+        }
     }
     finally {
-        $archive.Dispose()
+        if (Test-Path -LiteralPath $partialPath) {
+            Remove-Item -LiteralPath $partialPath -Force
+        }
     }
 
     Write-Host "OMP universal package: $outputPath"
