@@ -2,9 +2,7 @@ BeforeAll {
     $script:ScriptPath = Join-Path $PSScriptRoot '../../scripts/omp/test-cmd-wrappers.ps1'
     $script:RepoName = 'TimeoutFakeRepo'
     $script:TimeoutSeconds = 60
-    # `ping -n N 127.0.0.1` takes about N-1 seconds. Keep the wrapper asleep
-    # comfortably past the validation timeout so the timeout cleanup path runs.
-    $script:PingCount = 95
+    $script:SleepSeconds = 120
     # Outer bound for the whole child validation run (timeout + taskkill + exit).
     $script:ChildWaitMilliseconds = 240000
 }
@@ -26,18 +24,18 @@ Describe 'test-cmd-wrappers timeout cleanup' {
         Set-Content -LiteralPath (Join-Path $script:RepoDir 'omp-components.json') `
             -Value '{"repositoryKey": "TimeoutFakeRepo", "repositoryVersion": "0.0.1"}' `
             -Encoding Ascii
-        # A wrapper that simply outlives -PerRepositoryTimeoutSeconds. ping
-        # needs no stdin, unlike timeout.exe, so it sleeps reliably under a
-        # hidden redirected child process.
-        Set-Content -LiteralPath (Join-Path $script:WrapperDir 'build-universal-package.cmd') `
-            -Value "@echo off`r`nping -n $($script:PingCount) 127.0.0.1 >nul`r`n" `
-            -Encoding Ascii
-
-        # No name/start-time snapshot: other suites running in parallel spawn
-        # their own cmd/ping stand-ins. The wrapper cmd.exe command line always
-        # embeds the unique fixture root, and the script reports the wrapper
-        # PID when it terminates the tree, so both identify only this tree.
+        # Both cmd and the child must be identifiable even if the parent exits first.
+        # Record the child's PID before sleeping so a missing child cannot pass the test.
         $script:Marker = Split-Path -Leaf $script:FixtureRoot
+        $script:PidFile = Join-Path $script:WrapperDir 'sleeper.pid'
+        $sleeper = Join-Path $script:WrapperDir 'sleeper.ps1'
+        Set-Content -LiteralPath $sleeper -Encoding Ascii -Value @(
+            'Set-Content -LiteralPath (Join-Path $PSScriptRoot "sleeper.pid") -Value $PID'
+            "Start-Sleep -Seconds $($script:SleepSeconds)"
+        )
+        Set-Content -LiteralPath (Join-Path $script:WrapperDir 'build-universal-package.cmd') `
+            -Value "@echo off`r`npwsh -NoProfile -NonInteractive -WindowStyle Hidden -File `"%~dp0sleeper.ps1`" >nul 2>&1`r`n" `
+            -Encoding Ascii
 
         # Start-Process joins the array without quoting, so every path is quoted
         # here: the temporary directory can contain a space.
@@ -67,13 +65,8 @@ Describe 'test-cmd-wrappers timeout cleanup' {
         }
         else { '' }
 
-        # Anything still alive from this tree: a process whose command line
-        # embeds the unique fixture root. The launched wrapper cmd.exe always
-        # matches while it lives (its /c text quotes the wrapper path and the
-        # output directory below the fixture root), so an empty result proves
-        # the whole tree is gone: the fixture ping only ends with its parent.
         $script:Leftovers = @(
-            Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue |
+            Get-CimInstance -ClassName Win32_Process -Filter "Name = 'cmd.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop |
                 Where-Object {
                     $null -ne $_.CommandLine -and $_.CommandLine.Contains($script:Marker)
                 } |
@@ -82,12 +75,8 @@ Describe 'test-cmd-wrappers timeout cleanup' {
     }
 
     AfterAll {
-        foreach ($leftoverId in @($script:Leftovers)) {
-            try {
-                Stop-Process -Id $leftoverId -Force -ErrorAction SilentlyContinue
-            }
-            catch { }
-        }
+        # The fixture child exits by itself after its bounded sleep. Never
+        # terminate a process by a PID from an earlier snapshot.
         if ($null -ne $script:Child) {
             try { $script:Child.Dispose() } catch { }
         }
@@ -108,6 +97,9 @@ Describe 'test-cmd-wrappers timeout cleanup' {
     }
 
     It 'Leaves no wrapper process tree running afterwards' {
+        $sleeperId = [int](Get-Content -LiteralPath $script:PidFile -ErrorAction Stop)
+        $sleeperId | Should -BeGreaterThan 0
+        Get-Process -Id $sleeperId -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
         @($script:Leftovers) | Should -BeNullOrEmpty
     }
 }
