@@ -120,6 +120,69 @@ public sealed class RemoteInlineHttpClientTests
         Assert.Contains("auth-secret", requests[1].Cookie ?? string.Empty);
     }
 
+    [Theory]
+    [InlineData("https", "http://source.test/end", false, null)]
+    [InlineData("https", "https://source.test/end", true, null)]
+    [InlineData("http", "http://source.test/end", true, null)]
+    [InlineData("http", "https://source.test/end", true, null)]
+    [InlineData("https", "https://source.test/next", false, "http://source.test/end")]
+    [InlineData("http", "https://source.test/next", false, "http://source.test/end")]
+    [InlineData("https", "end", true, null)]
+    public async Task SourceRedirectSequence(
+        string scheme, string location, bool allowed, string? secondLocation)
+    {
+        var handler = new SequenceHandler(location, secondLocation);
+        using var factory = new RemoteProxyFactory($"{scheme}://source.test/stream/{{fileId}}");
+        using var app = factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["ODVGateway:WebClientSourceFallback:AllowedHosts:0"] = "https://source.test",
+                    ["ODVGateway:WebClientSourceFallback:AllowedHosts:1"] = "http://source.test"
+                }));
+            builder.ConfigureServices(services => services.AddHttpClient("ODVGateway.RemoteInline")
+                .ConfigurePrimaryHttpMessageHandler(() => handler));
+        });
+        using var client = app.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("http://gateway.test")
+        });
+        var session = StoreSession(app, "user-a", "sid-a", "auth-test");
+        using var response = await client.GetAsync(
+            $"/source/{Uri.EscapeDataString(session.SessionKey)}/0",
+            TestContext.Current.CancellationToken);
+
+        var start = new Uri($"{scheme}://source.test/stream/file-1");
+        var expected = new List<Uri> { start };
+        if (allowed || secondLocation is not null)
+        {
+            expected.Add(new Uri(start, location));
+        }
+
+        Assert.Equal(expected, handler.Requests);
+        Assert.Equal(allowed ? HttpStatusCode.OK : HttpStatusCode.BadGateway, response.StatusCode);
+    }
+
+    private sealed class SequenceHandler(string first, string? second) : HttpMessageHandler
+    {
+        public List<Uri> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request.RequestUri!);
+            Assert.Contains("auth-test", Assert.Single(request.Headers.GetValues("Cookie")));
+            var location = Requests.Count switch { 1 => first, 2 => second, _ => null };
+            return Task.FromResult(location is null
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) }
+                : new HttpResponseMessage(HttpStatusCode.Redirect)
+                {
+                    Headers = { Location = new Uri(location, UriKind.RelativeOrAbsolute) }
+                });
+        }
+    }
+
     private static GatewaySession StoreSession(
         WebApplicationFactory<Program> factory,
         string userId,

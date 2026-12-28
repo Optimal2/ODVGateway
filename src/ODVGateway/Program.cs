@@ -1569,8 +1569,13 @@ static async Task<RemoteSourceFetchResult> SendRemoteSourceFetchAsync(
             return new RemoteSourceFetchResult(null, "WebClient returned an invalid redirect location.");
         }
 
-        if (nextUri is null ||
-            !fallbackUrlBuilder.IsAllowedForServerFetch(
+        if (currentUri.Scheme == Uri.UriSchemeHttps && nextUri.Scheme == Uri.UriSchemeHttp)
+        {
+            response.Dispose();
+            return new RemoteSourceFetchResult(null, "WebClient redirect from HTTPS to HTTP was refused.");
+        }
+
+        if (!fallbackUrlBuilder.IsAllowedForServerFetch(
                 incomingRequest,
                 nextUri,
                 options.WebClientSourceFallback))
