@@ -69,6 +69,17 @@ for its `0.1.x` release line.
 
 ### Changed
 
+- **Upgrade guidance for server-side WebClient fetches** — With the default
+  `webClientSourceFallback.requireSameHost` rule and no explicit
+  `webClientSourceFallback.allowedHosts`, fetches behind a known proxy or a
+  translated port are refused unless you set `webClientSourceFallback.publicOrigin`
+  to the exact public origin (for example, `https://gateway.example:8443`).
+  The request and target must match its scheme, host and effective port.
+  DNS answers no longer authorize a host, even when they point to the gateway.
+  For direct access without `publicOrigin`, list exact host names in top-level
+  `AllowedHosts`. Wildcards such as `*.example.org`, `*` and `host:port` entries
+  no longer identify the gateway. With unrestricted host filtering, only a
+  literal IP matching the local listener address and port qualifies.
 - The `/prep` body cap now also applies under IIS in-process: `IISServerOptions.MaxRequestBodySize`
   follows `maxPrepBodyBytes`, like Kestrel's request limit and `FormOptions`. A `/prep` body above
   `maxPrepBodyBytes` answers `413` with a JSON error (both from `Content-Length` and from the host's
@@ -84,28 +95,9 @@ for its `0.1.x` release line.
 - `scripts/omp/export-universal-package.ps1` exports a package with exactly one
   object in Windows PowerShell 5.1, refuses an empty package, and keeps an earlier
   package with the same name until the new one is complete.
-- Server-side WebClient fetch targets are resolved from declared or local host identity:
-  with `webClientSourceFallback.requireSameHost` and no `allowedHosts`, the request host
-  must be grounded (a concrete top-level `AllowedHosts` entry, the connection's local endpoint, or a DNS name resolving to this machine)
-  (an IP literal, or `localhost` on a loopback connection); other request hosts are refused
-  before any fetch, and a Host header without a port means the scheme default, so a same-host
-  URL on another port is refused. `allowedHosts` entries (bare host, `host:port` and
-  `http(s)://host[:port]` forms) and `requireSameHost=false` resolve exactly as before.
-  Startup logs a warning when the fallback is enabled with `requireSameHost` and no
-  `allowedHosts` while host filtering accepts any host (`AllowedHosts` missing or `"*"`);
-  `/health` reports `webClientSourceFallback.hostFilteringUnrestricted`.
-- Server-side WebClient fetches now ground a DNS request host without declared host names: a
-  host name that resolves to the connection's local endpoint or to an address assigned to this
-  machine is accepted under `requireSameHost` with unrestricted host filtering, so deployments
-  reached by their normal DNS name keep working without `AllowedHosts`; a name resolving
-  elsewhere is refused. The target port must equal the arrival port (skipped only
-  when the request actually arrived from a `forwardedProxy.knownProxies` address;
-  a direct client on such a deployment keeps the check), a leading `*.` host-filtering entry matches subdomains on a dot
-  boundary, and bundle URLs handed only to the browser keep the historical behaviour while every
-  server-side fetch and redirect hop re-checks the grounded rule.
-- Host-name grounding resolution is cached in a bounded cache (expired entries
-  are swept and the earliest-expiring entries evicted at the cap); syntactically
-  invalid host names are neither resolved nor cached.
+- Server-side WebClient fetches check the configured host policy before
+  the first request and at each redirect. Browser-only bundle URLs retain
+  their previous behaviour.
 - `inlineSources.extensions`, `remoteInlineSources.extensions` and the remote cookie-name
   lists no longer repeat entries when a site file lists values the defaults already have.
   The configuration binder appends a configured array to the default array; duplicates are
