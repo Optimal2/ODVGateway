@@ -39,13 +39,15 @@ Describe 'test-cmd-wrappers timeout cleanup' {
         # PID when it terminates the tree, so both identify only this tree.
         $script:Marker = Split-Path -Leaf $script:FixtureRoot
 
+        # Start-Process joins the array without quoting, so every path is quoted
+        # here: the temporary directory can contain a space.
         $arguments = @(
-            '-NoProfile', '-NonInteractive', '-File', $script:ScriptPath,
-            '-WorkspaceRoot', $script:WorkspaceRoot,
+            '-NoProfile', '-NonInteractive', '-File', "`"$($script:ScriptPath)`"",
+            '-WorkspaceRoot', "`"$($script:WorkspaceRoot)`"",
             '-RepositoryName', $script:RepoName,
             '-PerRepositoryTimeoutSeconds', "$($script:TimeoutSeconds)",
-            '-OutputRoot', $script:OutputRoot,
-            '-LogRoot', $script:LogRoot
+            '-OutputRoot', "`"$($script:OutputRoot)`"",
+            '-LogRoot', "`"$($script:LogRoot)`""
         )
         $script:Child = Start-Process -FilePath 'pwsh' -ArgumentList $arguments `
             -WindowStyle Hidden -PassThru `
