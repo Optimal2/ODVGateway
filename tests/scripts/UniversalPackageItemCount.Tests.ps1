@@ -116,6 +116,22 @@ if (__LOCK__) { $global:FixtureLock = [System.IO.File]::Open($path, 'Open', 'Wri
         Get-PackedItemCount -Path $fixture.Package | Should -Be 2
     }
 
+    It 'preserves read-only status when replacement is blocked in <Runtime>' -TestCases $runtimeCases {
+        param($Runtime)
+
+        $fixture = New-ExportFixture -ObjectCount 1
+        Set-ItemProperty -LiteralPath $fixture.Package -Name IsReadOnly -Value $true
+        $lock = [System.IO.File]::Open($fixture.Package, 'Open', 'Read', 'Read')
+        try {
+            $result = Invoke-Export -Fixture $fixture -Runtime $Runtime
+        }
+        finally { $lock.Dispose() }
+
+        $result.ExitCode | Should -Not -Be 0
+        [System.IO.File]::ReadAllText($fixture.Package) | Should -Be 'earlier package'
+        (Get-Item -LiteralPath $fixture.Package).IsReadOnly | Should -BeTrue
+    }
+
     It 'creates the package when there is no earlier one in <Runtime>' -TestCases $runtimeCases {
         param($Runtime)
 

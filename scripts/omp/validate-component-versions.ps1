@@ -1026,6 +1026,21 @@ else {
         $repositoryBuildInputChanges[$repositoryBuildInput] = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $repositoryBuildInput -Errors $errors -CheckDescription "The repository-wide build input check (Check 13) for '$repositoryBuildInput'"
     }
 
+    # The release script owns the official version. Keep every other edit
+    # to build properties under the component lockstep rule.
+    $props = 'Directory.Build.props'
+    if ($repositoryBuildInputChanges[$props] -and (Test-Path -LiteralPath (Join-Path $repositoryRoot $props) -PathType Leaf)) {
+        $before = Get-GitFileTextAtRef -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $props -Errors $errors -CheckDescription 'Release version comparison'
+        $after = Get-Content -LiteralPath (Join-Path $repositoryRoot $props) -Raw -Encoding UTF8
+        $versionTag = '<Version>\s*[0-9]+\.[0-9]+\.[0-9]+\s*</Version>'
+        if ($before -and $after -and [regex]::Matches($before, $versionTag).Count -eq 1 -and
+            [regex]::Matches($after, $versionTag).Count -eq 1 -and
+            [regex]::Replace($before, $versionTag, '<Version/>').Replace("`r", '').TrimEnd() -ceq
+            [regex]::Replace($after, $versionTag, '<Version/>').Replace("`r", '').TrimEnd()) {
+            $repositoryBuildInputChanges[$props] = ''
+        }
+    }
+
     $centralPackageComparisonReady = $false
     $baseCentralPackageVersions = $null
     $headCentralPackageVersions = $null

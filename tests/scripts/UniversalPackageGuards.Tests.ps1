@@ -238,6 +238,24 @@ Set-Content -LiteralPath $env:UNIVERSAL_GUARD_PROBE -Value $OutputPath -Encoding
             }
         }
 
+        It 'Fails when artifact configuration mappings are given without a target' {
+            $root = New-GuardFixture
+            try {
+                $parts = New-ExporterFixture -Root $root
+                {
+                    & $script:ExporterScript `
+                        -RepositoryRoot $root `
+                        -OutputPath (Join-Path $root 'pkg.zip') `
+                        -AllComponents `
+                        -BuildArtifacts `
+                        -ArtifactConfigurationFile ("guard-test-web:appsettings.json={0}" -f $parts.HostConfig)
+                } | Should -Throw -ExpectedMessage '*cannot be included in a global package*'
+            }
+            finally {
+                Remove-GuardFixture -Root $root
+            }
+        }
+
         It 'Builds a global package when no host inputs are given' {
             $root = New-GuardFixture
             try {

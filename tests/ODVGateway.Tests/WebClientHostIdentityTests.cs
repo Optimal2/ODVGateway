@@ -68,7 +68,9 @@ public sealed class WebClientHostIdentityTests
     [InlineData(" * ; ", true)]
     [InlineData("example.com", false)]
     [InlineData("*,example.com", false)]
-    public void IsHostFilteringUnrestricted_RequiresAConcreteEntry(
+    [InlineData("*;example.com", true)]
+    [InlineData("example.com; * ", true)]
+    public void IsHostFilteringUnrestricted_RecognizesCatchAllEntries(
         string? configuredValue,
         bool expected)
     {

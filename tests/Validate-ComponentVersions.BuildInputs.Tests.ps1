@@ -144,6 +144,19 @@ Describe 'Check 13 watches repository-wide .NET build inputs' {
         Remove-TemporaryTestRepository -RootPath $script:repoRoot
     }
 
+    It 'ignores only the release version, not a simultaneous build change' {
+        $props = '<Project><PropertyGroup><Version>1.0.0</Version></PropertyGroup></Project>'
+        Write-BuildInputFile $script:repoRoot 'Directory.Build.props' $props
+        $baseline = git -C $script:repoRoot rev-parse HEAD
+        Write-BuildInputFile $script:repoRoot 'Directory.Build.props' ($props.Replace('1.0.0','1.0.1'))
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseline
+        $result.ExitCode | Should -Be 0 -Because $result.Output
+
+        Write-BuildInputFile $script:repoRoot 'Directory.Build.props' ($props.Replace('1.0.0','1.0.1').Replace('</PropertyGroup>', '<Optimize>true</Optimize></PropertyGroup>'))
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseline
+        $result.ExitCode | Should -Not -Be 0
+    }
+
     It 'Requires a bump when a runtime package version changes' {
         Update-CentralPackageVersion -RootPath $script:repoRoot -PackageId 'Runtime.Library' -Version '1.0.1'
 

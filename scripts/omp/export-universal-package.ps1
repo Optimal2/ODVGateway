@@ -19,7 +19,8 @@ one universal zip containing:
 Run without a host profile to create a global package. A global package is
 host-agnostic: host-configs/ and config-overlays/ are always excluded (every
 host configuration and config overlay has a hostKey and is per-host by
-definition), and passing -HostConfigurationFile/-ConfigOverlayFile without a
+definition), and passing -ArtifactConfigurationFile, -HostConfigurationFile or
+-ConfigOverlayFile without a
 target host profile fails the build. Pass -HostProfilePath or
 -TargetHostProfile with host-specific config/overlay/widget inputs to create a
 host-specific transport package; then host objects are included as before.
@@ -595,8 +596,8 @@ $includeHostSpecificObjects = -not [string]::IsNullOrWhiteSpace($TargetHostProfi
     -or -not [string]::IsNullOrWhiteSpace($HostProfilePath)
 
 if (-not $includeHostSpecificObjects `
-        -and ($HostConfigurationFile.Count -gt 0 -or $ConfigOverlayFile.Count -gt 0)) {
-    throw 'Host configuration files and config overlays are host-specific and cannot be included in a global package. Pass -TargetHostProfile (and optionally -HostProfilePath) to build a host-specific package, or remove -HostConfigurationFile/-ConfigOverlayFile.'
+        -and ($ArtifactConfigurationFile.Count -gt 0 -or $HostConfigurationFile.Count -gt 0 -or $ConfigOverlayFile.Count -gt 0)) {
+    throw 'Artifact configuration mappings, host configuration files and config overlays are host-specific and cannot be included in a global package. Pass -TargetHostProfile (and optionally -HostProfilePath) to build a host-specific package, or remove -ArtifactConfigurationFile/-HostConfigurationFile/-ConfigOverlayFile.'
 }
 
 if (-not [string]::IsNullOrWhiteSpace($HostProfilePath)) {
@@ -767,8 +768,19 @@ try {
 
         if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
             # File.Replace refuses a read-only target.
-            Set-ItemProperty -LiteralPath $outputPath -Name IsReadOnly -Value $false
-            [System.IO.File]::Replace($partialPath, $outputPath, [NullString]::Value)
+            $wasReadOnly = (Get-Item -LiteralPath $outputPath -Force).IsReadOnly
+            if ($wasReadOnly) {
+                Set-ItemProperty -LiteralPath $outputPath -Name IsReadOnly -Value $false
+            }
+            try {
+                [System.IO.File]::Replace($partialPath, $outputPath, [NullString]::Value)
+            }
+            catch {
+                if ($wasReadOnly -and (Test-Path -LiteralPath $outputPath -PathType Leaf)) {
+                    Set-ItemProperty -LiteralPath $outputPath -Name IsReadOnly -Value $true
+                }
+                throw
+            }
         }
         else {
             [System.IO.File]::Move($partialPath, $outputPath)

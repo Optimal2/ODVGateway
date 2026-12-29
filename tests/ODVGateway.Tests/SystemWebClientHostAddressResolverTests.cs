@@ -5,8 +5,11 @@ namespace ODVGateway.Tests;
 
 public sealed class SystemWebClientHostAddressResolverTests
 {
-    [Fact]
-    public void ResolveHost_InvalidHostName_IsNotResolvedOrCached()
+    [Theory]
+    [InlineData("invalid host!")]
+    [InlineData("127.0.0.1")]
+    [InlineData("::1")]
+    public void ResolveHost_InvalidHostName_IsNotResolvedOrCached(string host)
     {
         var calls = 0;
         var resolver = new SystemWebClientHostAddressResolver(_ =>
@@ -15,7 +18,7 @@ public sealed class SystemWebClientHostAddressResolverTests
             return [IPAddress.Parse("10.0.0.1")];
         });
 
-        var result = resolver.ResolveHost("invalid host!");
+        var result = resolver.ResolveHost(host);
 
         Assert.Empty(result);
         Assert.Equal(0, calls);

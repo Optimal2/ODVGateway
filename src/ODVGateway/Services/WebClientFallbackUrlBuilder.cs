@@ -51,11 +51,6 @@ public sealed class SystemWebClientHostAddressResolver : IWebClientHostAddressRe
             return [];
         }
 
-        if (IPAddress.TryParse(host, out var ipAddress))
-        {
-            return [ipAddress];
-        }
-
         return GetCached("host:" + host, () =>
         {
             try
@@ -441,7 +436,7 @@ public sealed class WebClientFallbackUrlBuilder
     }
 
     /// <summary>
-    /// Whether host filtering accepts any host: no concrete entry besides "*".
+    /// Whether host filtering accepts any host: a catch-all anywhere overrides the other entries.
     /// </summary>
     public static bool IsHostFilteringUnrestricted(IEnumerable<string>? snapshot)
     {
@@ -450,9 +445,15 @@ public sealed class WebClientFallbackUrlBuilder
             return true;
         }
 
-        return !snapshot.Any(entry =>
-            !string.IsNullOrWhiteSpace(entry) &&
-            !entry.Trim().Equals("*", StringComparison.Ordinal));
+        var hasEntry = false;
+        foreach (var entry in snapshot)
+        {
+            if (string.IsNullOrWhiteSpace(entry)) continue;
+            if (entry.Trim() == "*") return true;
+            hasEntry = true;
+        }
+
+        return !hasEntry;
     }
 
     private static bool IsSameHostTarget(
