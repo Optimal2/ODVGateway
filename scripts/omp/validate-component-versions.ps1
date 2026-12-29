@@ -390,8 +390,11 @@ function Get-ProjectPackageReferenceClosure {
     <#
     .SYNOPSIS
     Returns PackageReference ids from a component project and its complete
-    transitive ProjectReference closure. XML or project read failures are
-    validation errors, never an empty dependency answer.
+    transitive ProjectReference closure. XML or project read failures and
+    references to missing projects are validation errors, never an empty
+    dependency answer. Not judged here: a reference with an MSBuild expression
+    or wildcard, a missing file whose condition is Exists() on itself, and a missing
+    file outside the repository (Check 14 covers sibling repositories).
     #>
     param(
         [Parameter(Mandatory = $true)][string]$ProjectPath,
@@ -416,6 +419,7 @@ function Get-ProjectPackageReferenceClosure {
     $visitedProjects = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $pendingProjects = [System.Collections.Generic.Stack[string]]::new()
     $pendingProjects.Push([System.IO.Path]::GetFullPath($rootProject))
+    $repositoryPrefix = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 
     while ($pendingProjects.Count -gt 0) {
         $currentProject = $pendingProjects.Pop()
@@ -439,11 +443,33 @@ function Get-ProjectPackageReferenceClosure {
             }
         }
 
-        $referencedDirectories = @(Get-ProjectReferences -CsprojPath $currentProject | Sort-Object)
-        for ($index = $referencedDirectories.Count - 1; $index -ge 0; $index--) {
-            $referencedProjects = @(Get-ChildItem -LiteralPath $referencedDirectories[$index] -Filter '*.csproj' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)
-            if ($referencedProjects.Count -gt 0) {
-                $pendingProjects.Push($referencedProjects[0].FullName)
+        foreach ($projectReference in @($document.SelectNodes('//*[local-name()="ProjectReference"]'))) {
+            foreach ($includeValue in ($projectReference.GetAttribute('Include') -split ';')) {
+                $include = $includeValue.Trim().Replace('\', '/')
+                if ($include -eq '' -or $include.Contains('$(') -or $include.Contains('@(') -or $include.IndexOfAny([char[]]@('*', '?')) -ge 0) {
+                    continue
+                }
+
+                $projectFolder = Split-Path -Parent $currentProject
+                $referencedProject = Resolve-RepositoryPath -Path $include -BasePath $projectFolder
+                if (Test-Path -LiteralPath $referencedProject -PathType Leaf) {
+                    $pendingProjects.Push($referencedProject)
+                    continue
+                }
+
+                # Optional only when a whole condition asks whether this very file exists.
+                $isOptional = $false
+                foreach ($condition in @($projectReference.SelectNodes('ancestor-or-self::*/@Condition'))) {
+                    $existsMatch = [System.Text.RegularExpressions.Regex]::Match($condition.Value, "(?i)^\s*Exists\s*\(\s*'([^'`$@%]+)'\s*\)\s*$")
+                    if ($existsMatch.Success -and
+                        [string]::Equals((Resolve-RepositoryPath -Path $existsMatch.Groups[1].Value -BasePath $projectFolder), $referencedProject, [StringComparison]::OrdinalIgnoreCase)) {
+                        $isOptional = $true
+                    }
+                }
+                if (-not $isOptional -and $referencedProject.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    Add-ValidationError -Errors $Errors -Message "The Directory.Packages.props check for component '$ComponentKey' could not run: '$currentProject' references the project '$referencedProject', which does not exist."
+                    return $null
+                }
             }
         }
     }
@@ -943,6 +969,13 @@ else {
         $changedRefDirs = [System.Collections.Generic.List[string]]::new()
         foreach ($refDir in $allRefDirs) {
             if ($sharedProjectDirs.Contains($refDir)) {
+                continue
+            }
+
+            # Check 14 covers projects outside the repository.
+            $refDirPrefix = $refDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+            $rootPrefix = $repositoryRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+            if (-not $refDirPrefix.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
                 continue
             }
 

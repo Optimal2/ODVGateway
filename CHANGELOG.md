@@ -92,6 +92,11 @@ for its `0.1.x` release line.
 
 ### Fixed
 
+- Packaging and version scripts, synced with OpenModulePlatform: git warnings
+  are no longer counted as changed files, an explicit component version no
+  longer sets the version of a module definition that was selected automatically,
+  a platform root that is named but unusable stops the build with a clear
+  message, and a referenced project that is missing is reported.
 - `scripts/omp/export-universal-package.ps1` exports a package with exactly one
   object in Windows PowerShell 5.1, refuses an empty package, and keeps an earlier
   package with the same name until the new one is complete.
