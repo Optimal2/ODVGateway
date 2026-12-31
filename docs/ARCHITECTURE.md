@@ -176,7 +176,7 @@ for production; IIS or the host decides it.
 
 | Endpoint | Handler in `Program.cs` | Result |
 | --- | --- | --- |
-| `GET /health` | `MapGet("/health")` | JSON snapshot; `200` with `status: "ok"`, `503` with `status: "degraded"` when no dist folder resolves. |
+| `GET /health` | `MapGet("/health")` | JSON snapshot; `200` with `status: "ok"`, `503` with `status: "degraded"` when no dist folder resolves. Always carries a top-level `version`: the application version (from `<Version>` in `Directory.Build.props`), not the OMP artifact version. |
 | `POST /prep` | `MapPost("/prep")` | `200` with `sessionKey`, counts and `expiresUtc`; `400` bad payload; `403` guard rejection; `413` body above `maxPrepBodyBytes`; `429` store full. |
 | `GET /`, `GET /index.html` | `RenderViewerAsync` | Viewer HTML, a `302` to `?bundleUrl=`, or a status page (`400`, `403`, `404`, `503`; `Vary: Cookie`, `Cache-Control: no-store`). |
 | `GET /bundle/{sessionKey}` | `MapGet("/bundle/{sessionKey}")` | Bundle JSON with `X-ODVGateway-*` diagnostics headers; `404` when unknown or expired. |
@@ -311,7 +311,8 @@ frame with `ok: false` and an error text; the stream continues.
 ### Flow 3: health probe
 
 `GET /health` resolves the dist folder again, counts active sessions (pruning
-expired ones), and returns configuration values: limits, whether direct files
+expired ones), and returns the application `version` plus configuration values:
+limits, whether direct files
 are enabled, the number of trusted roots, the number of valid allowed
 initiators (`allowedInitiatorCount`, from
 `WebClientHandoffGuard.GetInitiatorConfigurationStatus`), the invalid entry
@@ -320,7 +321,9 @@ count (`invalidInitiatorCount`), whether the allowlist fails closed
 included. A list containing only `https://*.example.se`, for example, reports
 `allowedInitiatorCount=0` with `invalidInitiatorCount=1` and
 `initiatorListFailsClosed=true`. It returns the literal dist path only when
-`exposeOpenDocViewerDistPathInHealth` is true.
+`exposeOpenDocViewerDistPathInHealth` is true. `version` is the application
+version (from `<Version>` in `Directory.Build.props`, resolved once at startup
+from the ODVGateway assembly), not the OMP artifact version.
 
 ## 4. Data
 
@@ -601,7 +604,9 @@ manual dispatch.
   folder and to the console. Every line carries `cid=<correlation id>`. The
   IIS stdout log is off in `web.config`.
 - **Health.** `GET /health` returns `503` when the dist folder is missing. It
-  does not check trusted roots or the WebClient. Counters to watch:
+  does not check trusted roots or the WebClient. It always reports the
+  application `version` (not the OMP artifact version), readable without
+  signing in. Counters to watch:
   `activeSessions`, `sessionCapacityRejections`, `webClientHandoff.rejectedCount`,
   and the allowlist summary `webClientHandoff.allowedInitiatorCount` /
   `invalidInitiatorCount` / `initiatorListFailsClosed`.

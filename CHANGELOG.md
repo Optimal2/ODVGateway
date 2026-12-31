@@ -8,6 +8,13 @@ for its `0.x` release line.
 
 ## [Unreleased]
 
+### Added
+
+- `GET /health` reports the application version as a top-level `version` string
+  in both the `ok` and the `degraded` answer, readable anonymously without
+  signing in. It is the official application version (`<Version>` in
+  `Directory.Build.props`), not the OMP artifact version.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

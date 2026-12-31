@@ -141,6 +141,11 @@ if (startupOptions.ForwardedProxy.Enabled)
 var distResolver = app.Services.GetRequiredService<OpenDocViewerDistResolver>();
 var distPath = distResolver.ResolveDistPath();
 
+// The official application version (<Version> in Directory.Build.props),
+// resolved once at startup and reused by every /health answer. This is the
+// application version, not the OMP artifact version in omp-components.json.
+var gatewayVersion = GatewayVersion.Value;
+
 LogProductionCompatibilityWarnings(
     app.Logger,
     startupOptions,
@@ -243,6 +248,7 @@ app.MapGet("/health", (
     return Results.Json(new
     {
         status = distAvailable ? "ok" : "degraded",
+        version = gatewayVersion,
         openDocViewerDistPath = exposeDistPath ? resolvedDistPath : null,
         openDocViewerDistAvailable = distAvailable,
         requireExplicitOpenDocViewerDistPath = currentOptions.RequireExplicitOpenDocViewerDistPath,

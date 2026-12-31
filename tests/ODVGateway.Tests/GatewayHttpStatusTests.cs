@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -98,6 +99,52 @@ public sealed class GatewayHttpStatusTests
         {
             DeleteTempDirectory(distPath);
         }
+    }
+
+    [Fact]
+    public async Task Health_DistAvailable_ReportsAssemblyVersion()
+    {
+        // /health must expose the official application version (<Version> in
+        // Directory.Build.props, baked into the ODVGateway assembly) without
+        // signing in, in both the ok and the degraded answer.
+        var distPath = CreateDistDirectory();
+        try
+        {
+            using var factory = new GatewayFactory(distPath);
+            using var client = factory.CreateClient();
+
+            using var response = await client.GetAsync("/health", TestContext.Current.CancellationToken);
+            var payload = JsonNode.Parse(
+                await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!.AsObject();
+
+            Assert.Equal(ExpectedGatewayVersion(), payload["version"]!.GetValue<string>());
+        }
+        finally
+        {
+            DeleteTempDirectory(distPath);
+        }
+    }
+
+    [Fact]
+    public async Task Health_DistUnavailable_ReportsAssemblyVersion()
+    {
+        using var factory = new GatewayFactory(distPath: null);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync("/health", TestContext.Current.CancellationToken);
+        var payload = JsonNode.Parse(
+            await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!.AsObject();
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(ExpectedGatewayVersion(), payload["version"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("1.2.3+abc", "1.2.3")]
+    [InlineData("1.2.3", "1.2.3")]
+    public void GatewayVersionSuffix_StripsBuildMetadata(string informationalVersion, string expected)
+    {
+        Assert.Equal(expected, GatewayVersion.StripBuildMetadataSuffix(informationalVersion));
     }
 
     [Fact]
@@ -632,6 +679,19 @@ public sealed class GatewayHttpStatusTests
         {
             Directory.Delete(path, recursive: true);
         }
+    }
+
+    // The expected /health version, derived independently from the
+    // AssemblyInformationalVersionAttribute baked into the ODVGateway
+    // assembly (any gateway type pins that assembly, never the test host).
+    private static string ExpectedGatewayVersion()
+    {
+        var informationalVersion = typeof(GatewaySessionStore).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? typeof(GatewaySessionStore).Assembly.GetName().Version?.ToString()
+            ?? string.Empty;
+        var plus = informationalVersion.IndexOf('+', StringComparison.Ordinal);
+        return plus < 0 ? informationalVersion : informationalVersion.Substring(0, plus);
     }
 
     private static string EncodeBase64Url(string json)
