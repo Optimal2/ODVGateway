@@ -75,8 +75,10 @@ ODVGateway/
 
 ## Verify It Works
 
-- `GET /health` should return `200 OK` with `status: "ok"` and
-  `openDocViewerDistAvailable: true`. The endpoint returns `503
+- `GET /health` should return `200 OK` with `status: "ok"`,
+  `openDocViewerDistAvailable: true`, and `version` (the application
+  version from `<Version>` in `Directory.Build.props`, not the OMP
+  artifact version). The endpoint returns `503
   Service Unavailable` if the dist folder is missing — that is the
   expected status-code signal for a degraded instance.
   `webClientHandoff.allowedInitiatorCount` counts only valid configured

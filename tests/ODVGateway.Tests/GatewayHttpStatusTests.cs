@@ -684,14 +684,24 @@ public sealed class GatewayHttpStatusTests
     // The expected /health version, derived independently from the
     // AssemblyInformationalVersionAttribute baked into the ODVGateway
     // assembly (any gateway type pins that assembly, never the test host).
+    // The NotEqual guard needs the test assembly to carry its own distinct
+    // informational version (see InformationalVersion in
+    // ODVGateway.Tests.csproj); without that difference a wrong-assembly
+    // read would still pass.
     private static string ExpectedGatewayVersion()
     {
-        var informationalVersion = typeof(GatewaySessionStore).Assembly
+        var gatewayInformationalVersion = typeof(GatewaySessionStore).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(GatewaySessionStore).Assembly.GetName().Version?.ToString()
             ?? string.Empty;
-        var plus = informationalVersion.IndexOf('+', StringComparison.Ordinal);
-        return plus < 0 ? informationalVersion : informationalVersion.Substring(0, plus);
+        var plus = gatewayInformationalVersion.IndexOf('+', StringComparison.Ordinal);
+        var expected = plus < 0 ? gatewayInformationalVersion : gatewayInformationalVersion.Substring(0, plus);
+        var testInformationalVersion = typeof(GatewayHttpStatusTests).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? typeof(GatewayHttpStatusTests).Assembly.GetName().Version?.ToString()
+            ?? string.Empty;
+        Assert.NotEqual(testInformationalVersion, expected);
+        return expected;
     }
 
     private static string EncodeBase64Url(string json)

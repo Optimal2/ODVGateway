@@ -7,6 +7,10 @@
     <IsPackable>false</IsPackable>
     <!-- xunit.v3 test projects are self-hosting executables. -->
     <OutputType>Exe</OutputType>
+    <!-- Distinct from the gateway's <Version> in Directory.Build.props: the
+         /health version tests must read the gateway assembly, never the test
+         host, and a shared value would hide that mistake. -->
+    <InformationalVersion>0.0.0-tests</InformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
