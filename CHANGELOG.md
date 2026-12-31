@@ -4,9 +4,11 @@ All notable changes to ODVGateway are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
-for its `0.1.x` release line.
+for its `0.x` release line.
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-31
 
 ### Added
 
@@ -89,6 +91,15 @@ for its `0.1.x` release line.
   Entry texts are not reported. The startup warning now names invalid `allowedInitiatorUrls`
   entries, says every handoff will be refused when the list fails closed, and keeps the
   empty-list warning for an intentionally empty list.
+- Test packages bumped to xunit.v3.mtp-off 4.0.4, xunit.runner.visualstudio 4.0.2,
+  Microsoft.NET.Test.Sdk 18.13.0, and Microsoft.AspNetCore.Mvc.Testing and
+  Microsoft.Bcl.AsyncInterfaces 10.0.16. No runtime dependency changed.
+- The pre-push hook skips the local CI gate for a push that only deletes remote
+  branches. `scripts/local-ci.ps1` can offload unit tests through `LOCAL_CI_OFFLOAD`
+  and verifies the offloaded results against local test discovery.
+- A unit test pins that `.mjs` files from the viewer's dist are served as
+  `text/javascript`, which the pdf.js worker check in OpenDocViewer v2.14.0 requires.
+  The behaviour itself is unchanged.
 
 ### Fixed
 
@@ -128,7 +139,7 @@ for its `0.1.x` release line.
   followed manually, at most 5 hops, and every hop is checked against
   `webClientSourceFallback.requireSameHost` / `allowedHosts` before the per-session `Cookie` header
   is attached. A refused, invalid or over-limit redirect answers `502` on `/source` and an
-  `ok:false` frame in a source pack.
+  `ok:false` frame in a source pack. A redirect from HTTPS to HTTP is refused.
 - `webClientHandoff.allowedInitiatorUrls` fails closed when entries are configured but none can be
   parsed (for example `*.example.se` or `*`): the handoff guard rejects every handoff instead of
   treating the list as empty and accepting every initiator. Invalid entries are ignored when at

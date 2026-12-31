@@ -8,9 +8,9 @@ Security issues should be reported privately before public disclosure.
 
 ## Supported Versions
 
-**ODVGateway v0.1.46** is the current supported release and the recommended
+**ODVGateway v0.2.0** is the current supported release and the recommended
 deployment target. The OMP artifact version built from the same source at the
-time of the release is `0.1.93`, and `0.1.94` (`odvgateway-web` in `omp-components.json`) is the first artifact that carries application version 0.1.46; the
+time of the release is `0.1.112` (`odvgateway-web` in `omp-components.json`), which still reports application version 0.1.46; the first artifact that carries application version 0.2.0 is bumped from the post-release commit. The
 two lines are deliberately independent and are not forced to match. Read each version out of
 its source file — `Directory.Build.props` for the application version and
 `omp-components.json` for the OMP artifact.
@@ -28,7 +28,8 @@ test-standard and dependency updates listed below.
 
 | Version | Security support | Notes |
 | --- | --- | --- |
-| 0.1.46 | :white_check_mark: | Current recommended release and only supported baseline |
+| 0.2.0 | :white_check_mark: | Current recommended release and only supported baseline |
+| 0.1.46 | :x: | Superseded by v0.2.0: WebClient fetches without a cookie jar and with every redirect checked, server-side fetches only from a declared host identity, a handoff allow-list that fails closed when no entry is valid, `/prep` limit under IIS in-process |
 | 0.1.45 | :x: | Superseded by v0.1.46: JPEG XL and AVIF sources, `/prep` bodies accepted up to `maxPrepBodyBytes`, source packs that survive a failing source, opt-in reverse proxy support, relative client file paths rejected before resolution |
 | 0.1.44 | :x: | Superseded by v0.1.45: server-side signature validation and its worker removed (the viewer checks signatures itself), default CSP permits `'wasm-unsafe-eval'` for the viewer's opt-in OCR, a viewer request racing its `/prep` waits for it |
 | 0.1.43 | :x: | Superseded by v0.1.44: server-side PDF signature validation (off by default, isolated worker process), startup warning for a disabled bundle handoff, release SBOM, themed status pages, build output reproducible across checkout paths |
@@ -41,8 +42,19 @@ test-standard and dependency updates listed below.
 
 ## Recent release context
 
-The most recent releases are listed below for operational context. Only v0.1.46
+The most recent releases are listed below for operational context. Only v0.2.0
 is supported.
+
+### ODVGateway v0.2.0
+Changes since v0.1.46:
+
+- No CVE is assigned. The first three items close weaknesses in v0.1.46 and earlier; upgrade to get them.
+- The HTTP client that fetches sources from WebClient keeps no cookie jar (`UseCookies = false`). Earlier versions used the default handler, which stores `Set-Cookie` responses in one container shared by all sessions, so a cookie set by WebClient for one session could be sent with another session's fetch.
+- Redirects from WebClient are followed by the gateway instead of the HTTP handler, at most 5 hops. Each hop is checked against `webClientSourceFallback.requireSameHost` / `allowedHosts` before the session `Cookie` header is attached, and a redirect from HTTPS to HTTP is refused. Earlier versions followed redirects automatically.
+- `webClientHandoff.allowedInitiatorUrls` fails closed when entries are configured but none can be parsed (wildcards, non-http(s) schemes, malformed scheme prefixes). Earlier versions treated such a list as empty and accepted every initiator.
+- Server-side fetches require a declared host identity: `webClientSourceFallback.publicOrigin`, an exact top-level `AllowedHosts` name on the arrival port, the listener's own IP literal and port, or a `webClientSourceFallback.allowedHosts` entry. A request `Host` header, a DNS answer, a wildcard `AllowedHosts` entry or a forwarded `Host` alone is not enough. This is a behaviour change that needs a configuration check; see the upgrade guidance in `release-notes/v0.2.0.md`.
+- The `500` error response keeps `X-Correlation-ID` and the security headers. A `/prep` body above `maxPrepBodyBytes` answers `413`, and the limit also applies under IIS in-process.
+- No runtime dependency changed (NLog.Web.AspNetCore 6.3.0). No known vulnerable packages at the time of the release; the release carries a CycloneDX SBOM.
 
 ### ODVGateway v0.1.46
 Changes since v0.1.45:
@@ -199,18 +211,21 @@ handoff and source-access configuration:
   Redirects are followed manually, at most 5 hops, and every hop is checked
   against `webClientSourceFallback.requireSameHost` / `allowedHosts` before the
   per-session `Cookie` header is attached; a cross-host redirect is refused
-  (`502` on `/source`, an `ok:false` frame in a source pack). The same-host
-  rule additionally requires the request host itself to be grounded
-  server-side: it matches a concrete top-level `AllowedHosts` entry (a leading
-  `*.` entry matches subdomains on a dot boundary), an IP literal equal to the
-  connection's local endpoint, `localhost` on a loopback connection, or a DNS
-  name that resolves to this machine. The target port must equal the arrival
-  port (`Connection.LocalPort`), except when the request actually arrived
-  from a `forwardedProxy.knownProxies` address (a direct client on such a
-  deployment keeps the arrival-port check). A
-  request host naming another server is refused before any fetch, as is a
-  same-host URL on another port. Fallback URLs handed only to the browser are
-  not grounded; every server-side fetch re-checks the grounded rule.
+  (`502` on `/source`, an `ok:false` frame in a source pack), as is a redirect
+  from HTTPS to HTTP. The same-host rule requires the target to match the
+  request's scheme, host and effective port, and additionally requires that
+  host to be identified server-side. With
+  `webClientSourceFallback.publicOrigin` set, the target must equal that exact
+  origin. Without it, a request that arrived from a
+  `forwardedProxy.knownProxies` address is refused; any other request must
+  target the arrival port (`Connection.LocalPort`), and its host must equal an
+  exact top-level `AllowedHosts` entry or, when `AllowedHosts` accepts any
+  host, be an IP literal equal to the connection's local address. Wildcard
+  `AllowedHosts` entries and DNS answers do not identify the gateway. A
+  `webClientSourceFallback.allowedHosts` entry allows its target independently
+  of the request host, so list only WebClient hosts there. Fallback URLs
+  handed only to the browser use the earlier host comparison; every
+  server-side fetch re-checks the full rule.
 - the `/prep` body limit under IIS in-process follows `maxPrepBodyBytes`
   through `IISServerOptions.MaxRequestBodySize`, matching Kestrel and
   `FormOptions`; bodies above the limit answer `413` instead of an internal

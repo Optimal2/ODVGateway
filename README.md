@@ -472,7 +472,7 @@ reporting, and deployment hardening guidance.
 | [docs/DEV-SETUP.md](docs/DEV-SETUP.md) | Local clone layout, dev-only settings, demo source files. |
 | [scripts/omp/README.md](scripts/omp/README.md) | OMP packaging and version-lockstep tooling. |
 | [tools/appsettings-generator/README.md](tools/appsettings-generator/README.md) | Generate and drift-check a site `appsettings.json` from the shipped sample plus a site profile (not packaged). |
-| [release-notes/](release-notes/) | Per-version release notes (v0.1.39 – v0.1.46). |
+| [release-notes/](release-notes/) | Per-version release notes (v0.1.39 – v0.2.0). |
 | [docs/reproducible-artifacts.md](docs/reproducible-artifacts.md) | Why checkout line endings are pinned and how to compare OMP artifact packages. |
 | [docs/STANDALONE-INSTALLER.md](docs/STANDALONE-INSTALLER.md) | Standalone MSI installer: WiX 5.0.2 toolchain, signing, administrator-file preservation, install/upgrade/uninstall, what the signature proves. |
 

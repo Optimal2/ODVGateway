@@ -20,7 +20,27 @@ public sealed class StaticFileCacheTests
         await AssertCacheControl("assets/app.abc123.js", "public, max-age=31536000, immutable");
     }
 
+    // OpenDocViewer v2.14.0 fetches the pdf.js worker script before pdf.js uses it
+    // and requires a script content type. The gateway serves the viewer's dist
+    // itself, so the viewer's own web.config MIME mapping does not apply here.
+    [Fact]
+    public async Task ModuleScript_IsServedAsJavaScript()
+    {
+        using var response = await GetDistFile("assets/pdf.worker.min-abc123.mjs");
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal("text/javascript", response.Content.Headers.ContentType?.MediaType);
+    }
+
     private static async Task AssertCacheControl(string relativePath, string expected)
+    {
+        using var response = await GetDistFile(relativePath);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal(expected, response.Headers.CacheControl?.ToString());
+    }
+
+    private static async Task<HttpResponseMessage> GetDistFile(string relativePath)
     {
         var distPath = Path.Join(Path.GetTempPath(), "odvgateway-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Join(distPath, "assets"));
@@ -28,16 +48,14 @@ public sealed class StaticFileCacheTests
         File.WriteAllText(Path.Join(distPath, "odv.config.js"), "window.odvConfig = {};");
         File.WriteAllText(Path.Join(distPath, "odv.site.config.js"), "window.odvSiteConfig = {};");
         File.WriteAllText(Path.Join(distPath, "assets", "app.abc123.js"), "console.log('asset');");
+        File.WriteAllText(Path.Join(distPath, "assets", "pdf.worker.min-abc123.mjs"), "export {};");
 
         try
         {
             using var factory = new StaticFileFactory(distPath);
             using var client = factory.CreateClient();
 
-            using var response = await client.GetAsync("/" + relativePath, TestContext.Current.CancellationToken);
-
-            Assert.True(response.IsSuccessStatusCode);
-            Assert.Equal(expected, response.Headers.CacheControl?.ToString());
+            return await client.GetAsync("/" + relativePath, TestContext.Current.CancellationToken);
         }
         finally
         {
